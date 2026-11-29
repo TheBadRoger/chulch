@@ -18,7 +18,28 @@ import java.nio.file.*;
 import java.util.Arrays;
 public class KnotClient {
     public static void main(String[] args) throws Exception {
-        boolean active = Files.exists(Path.of("resourcepacks/Test.zip"));
+        String candidates = System.getProperty("fabric.addMods");
+        if (candidates == null || !candidates.startsWith("@"))
+            throw new AssertionError("Fabric needs its mod discovery system property");
+        var paths = Files.readAllLines(Path.of(candidates.substring(1)));
+        var argv = Arrays.asList(args);
+        var assets = Path.of(argv.get(argv.indexOf("--assetsDir") + 1));
+        var client = Arrays.stream(System.getProperty("java.class.path").split(java.io.File.pathSeparator))
+                .map(Path::of).filter(p -> p.endsWith("1.20.1.jar")).findFirst().orElseThrow();
+        if (!client.startsWith(assets.getParent()) || !Files.readString(client).equals("client"))
+            throw new AssertionError("expected the original client JAR in the shared store");
+        Files.writeString(Path.of("observed-client.txt"), client.toString());
+        var index = argv.get(argv.indexOf("--assetIndex") + 1);
+        if (!index.matches("[0-9a-f]{64}") || !Files.isRegularFile(assets.resolve("indexes/" + index + ".json"))
+                || !assets.endsWith(Path.of("store", "assets")))
+            throw new AssertionError("expected the shared content-addressed index");
+        if (paths.size() != 1 || !Files.isRegularFile(Path.of(paths.get(0))) || Files.exists(Path.of("mods/a.jar")))
+            throw new AssertionError("expected one shared mod JAR");
+        boolean active = net.minecraft.server.packs.repository.FolderRepositorySource.containsPublicPack();
+        if (Files.exists(Path.of("resourcepacks/Test.zip"))) throw new AssertionError("unexpected private copy");
+        var loaderLibrary = Path.of(KnotClient.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        if (loaderLibrary.startsWith(assets.getParent().resolve("libraries")) == Boolean.getBoolean("fixture.conflict"))
+            throw new AssertionError("expected a shared Maven path: " + loaderLibrary);
         boolean shader = Files.exists(Path.of("shaderpacks/Sky/shaders/basic.fsh"));
         if (active != shader || active != Boolean.parseBoolean(System.getenv("EXPECT_PACKS")))
             throw new AssertionError("shared packs in game directory");
@@ -30,10 +51,56 @@ public class KnotClient {
     }
 }"#,
     )?;
+    fs::write(
+        tmp.join("FolderRepositorySource.java"),
+        r#"
+package net.minecraft.server.packs.repository;
+import java.nio.file.*;
+import java.util.function.BiConsumer;
+public class FolderRepositorySource {
+    static void discoverPacks(Path dir, boolean unused, BiConsumer<Path, Boolean> found) throws Exception {
+        try (var paths = Files.newDirectoryStream(dir)) {
+            for (var p : paths) found.accept(p, p.isAbsolute());
+        }
+    }
+    public static boolean containsPublicPack() throws Exception {
+        var dir = Files.createDirectories(Path.of("resourcepacks"));
+        boolean[] result = {false};
+        discoverPacks(dir, false, (p, absolute) -> {
+            if (p.endsWith("Test.zip") && absolute && Files.isRegularFile(p)) result[0] = true;
+        });
+        return result[0];
+    }
+}"#,
+    )?;
+    fs::write(
+        tmp.join("EarlyClient.java"),
+        r#"
+package net.fabricmc.loader.impl.launch.knot;
+import java.nio.file.*;
+public class EarlyClient {
+    public static void main(String[] args) throws Exception {
+        var file = Path.of("mods/early.jar");
+        if (!Files.isRegularFile(file)) throw new AssertionError("missing early JAR");
+        try (var jar = new java.util.jar.JarFile(file.toFile())) {
+            if (jar.getEntry("META-INF/services/net.minecraftforge.fixture") == null)
+                throw new AssertionError("incorrect early JAR contents");
+        }
+        if (Boolean.getBoolean("fixture.edit")) Files.writeString(file, "private edit");
+        if (Boolean.getBoolean("fixture.fail")) System.exit(19);
+    }
+}"#,
+    )?;
     assert!(
         Command::new(bin.join("javac.exe"))
             .current_dir(tmp)
-            .args(["-d", ".", "KnotClient.java"])
+            .args([
+                "-d",
+                ".",
+                "KnotClient.java",
+                "FolderRepositorySource.java",
+                "EarlyClient.java"
+            ])
             .status()?
             .success()
     );
@@ -48,7 +115,16 @@ public class KnotClient {
             .success()
     );
     fs::copy(a.source.join(jar), b.source.join(jar))?;
+    for fixture in [&a, &b] {
+        super::fixture::pack_zip(
+            &fixture.source.join("a.jar"),
+            "fabric.mod.json",
+            &serde_json::json!({"id":"sample"}),
+            &[],
+        )?;
+    }
     a.install("first")?;
+    a.install("sibling")?;
     b.install("second")?;
     write(
         &b.root,
@@ -80,26 +156,42 @@ public class KnotClient {
     assert_eq!(Path::new(&displayed).canonicalize()?, pool.canonicalize()?);
     write(&pool, "resourcepacks/Test.zip", b"test")?;
     write(&pool, "shaderpacks/Sky/shaders/basic.fsh", b"shader")?;
-    let java = java.to_str().unwrap();
     write(
-        &a.root,
-        "instances/first/launch-args.toml",
-        br#"[jvm]
+        tmp,
+        "profile/chulch/launcher.toml",
+        br#"[jvm-default]
+max_memory = "320M"
+[game-default]
+width = 900
+height = 720
+[account]
+offline_name = "GlobalPlayer"
+"#,
+    )?;
+    let java = java.to_str().unwrap();
+    let java_line = toml::Value::String(java.to_owned());
+    let instance_settings = format!(
+        r#"[jvm]
+java = {java_line}
 max_memory = "256M"
-extra = ["-Dfixture.jvm=saved","-Xmx512M"]
+extra = "-Dfixture.jvm=saved -Xmx512M"
 [game]
 width = 1280
 fullscreen = false
-extra = ["--width=800", "--fullscreen", "--label", "saved value"]
-"#,
+extra = '--width=800 --fullscreen --label "saved value"'
+"#
+    );
+    write(
+        &a.root,
+        "instances/first/launch-args.toml",
+        instance_settings.as_bytes(),
     )?;
+    assert!(run(&a.root, &["java", "first"], false)?.contains("17"));
     run(
         &a.root,
         &[
             "launch",
             "first",
-            "--java",
-            java,
             "--jvm-arg=-Dfixture.jvm=one shot",
             "--jvm-arg=-XX:MaxHeapSize=768M",
             "--",
@@ -116,6 +208,13 @@ extra = ["--width=800", "--fullscreen", "--label", "saved value"]
         "one shot"
     );
     let args = fs::read_to_string(first.join("observed-game.txt"))?;
+    assert!(args.lines().any(|s| s == "GlobalPlayer"));
+    assert!(
+        args.lines()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|p| p == ["--height", "720"])
+    );
     assert_eq!(args.lines().filter(|a| *a == "--width").count(), 1);
     assert!(
         args.lines()
@@ -168,9 +267,91 @@ extra = ["--width=800", "--fullscreen", "--label", "saved value"]
     );
     run(&b.root, &["resources", "clear"], false)?;
     run(&a.root, &["launch", "first", "--java", java], false)?;
+    run(&a.root, &["launch", "sibling", "--java", java], false)?;
+    assert_eq!(
+        fs::read(first.join("observed-client.txt"))?,
+        fs::read(a.root.join("instances/sibling/game/observed-client.txt"))?
+    );
     assert_eq!(fs::read_to_string(first.join("observed-jvm.txt"))?, "saved");
+    // Same coordinate, different content. Both instances must continue using their own library.
+    fs::write(tmp.join("variant.txt"), "second build")?;
+    assert!(
+        Command::new(bin.join("jar.exe"))
+            .current_dir(tmp)
+            .arg("uf")
+            .arg(a.source.join(jar))
+            .arg("variant.txt")
+            .status()?
+            .success()
+    );
+    a.install("conflict")?;
+    run(
+        &a.root,
+        &[
+            "launch",
+            "conflict",
+            "--java",
+            java,
+            "--jvm-arg=-Dfixture.conflict=true",
+        ],
+        false,
+    )?;
+    run(&a.root, &["launch", "sibling", "--java", java], false)?;
     assert!(!fs::read_to_string(first.join("observed-game.txt"))?.contains("two words"));
     assert!(pool.join("resourcepacks/Test.zip").is_file());
+    let mut recipe = a.recipe.clone();
+    recipe["loader"] = serde_json::json!("forge");
+    recipe["fabric"] = serde_json::json!("47.4.0");
+    recipe["packFiles"] =
+        serde_json::json!([{"role":"mod","source":"early.jar","target":"mods/early.jar"}]);
+    let profile = serde_json::json!({"id":"1.20.1-forge-47.4.0","inheritsFrom":"1.20.1",
+        "mainClass":"net.fabricmc.loader.impl.launch.knot.EarlyClient","libraries":[{"name":"net.fabricmc:fabric-loader:0.16.9"}]});
+    fs::write(a.source.join("fabric.json"), serde_json::to_vec(&profile)?)?;
+    fs::write(&a.manifest, serde_json::to_vec(&recipe)?)?;
+    super::fixture::pack_zip(
+        &a.source.join("early.jar"),
+        "META-INF/mods.toml",
+        &serde_json::json!({}),
+        &[("META-INF/services/net.minecraftforge.fixture", b"provider")],
+    )?;
+    a.install("early")?;
+    let early = a.root.join("instances/early");
+    let visible = early.join("game/mods/early.jar");
+    assert!(!visible.exists());
+    assert!(
+        run(
+            &a.root,
+            &[
+                "launch",
+                "early",
+                "--java",
+                java,
+                "--jvm-arg=-Dfixture.fail=true"
+            ],
+            false
+        )
+        .is_err()
+    );
+    assert!(!visible.exists() && !early.join("early-mods-run.json").exists());
+    // Simulate interruption after projection. The next client still gets exactly one original JAR.
+    fs::copy(
+        early.join("shared-mods.json"),
+        early.join("early-mods-run.json"),
+    )?;
+    fs::copy(a.source.join("early.jar"), &visible)?;
+    run(
+        &a.root,
+        &[
+            "launch",
+            "early",
+            "--java",
+            java,
+            "--jvm-arg=-Dfixture.edit=true",
+        ],
+        false,
+    )?;
+    assert_eq!(fs::read(&visible)?, b"private edit");
+    assert!(chulch::maintenance::verify(&a.root)?.issues.is_empty());
     Ok(())
 }
 

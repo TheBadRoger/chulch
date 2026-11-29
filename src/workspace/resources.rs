@@ -192,7 +192,8 @@ fn pack_name(
     unreachable!()
 }
 
-fn prepare(instance: &Path, stage: &Path, pool: &Path) -> Result<()> {
+fn prepare(instance: &Path, stage: &Path, pool: &Path, direct: bool) -> Result<Vec<PathBuf>> {
+    let mut direct_packs = Vec::new();
     let game = under(instance, "game")?;
     let real_game = game.canonicalize()?;
     let real_stage = stage.canonicalize()?;
@@ -214,15 +215,23 @@ fn prepare(instance: &Path, stage: &Path, pool: &Path) -> Result<()> {
                 .any(|p| p.starts_with(&real) || real.starts_with(p)),
             "shared {kind} overlaps instance or launch data"
         );
-        let packs = fs::read_dir(&source)?.collect::<std::io::Result<Vec<_>>>()?;
+        let mut packs = fs::read_dir(&source)?.collect::<std::io::Result<Vec<_>>>()?;
+        packs.sort_by_key(|e| e.file_name());
         if packs.is_empty() {
             continue;
         }
         let target = under(&game, kind)?;
         fs::create_dir_all(&target)?;
-        let mut occupied = fs::read_dir(&target)?
-            .map(|e| Ok(e?.file_name().to_string_lossy().to_lowercase()))
-            .collect::<std::io::Result<BTreeSet<_>>>()?;
+        let mut occupied = BTreeSet::new();
+        let mut known = BTreeSet::new();
+        for entry in fs::read_dir(&target)? {
+            let entry = entry?;
+            occupied.insert(entry.file_name().to_string_lossy().to_lowercase());
+            // Unreadable private packs still reserve their names and remain untouched.
+            if let Ok(digest) = pack_digest(&entry.path(), None) {
+                known.insert(digest);
+            }
+        }
         let originals = packs
             .iter()
             .map(|e| e.file_name().to_string_lossy().to_lowercase())
@@ -233,15 +242,32 @@ fn prepare(instance: &Path, stage: &Path, pool: &Path) -> Result<()> {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid shared pack filename"))?;
             crate::storage::paths::component(&name)?;
+            let digest = pack_digest(&entry.path(), None)?;
+            if !known.insert(digest.clone()) {
+                continue;
+            }
             let name = pack_name(
                 &name,
                 entry.file_type()?.is_file(),
                 &mut occupied,
                 &originals,
             );
+            if direct
+                && kind == "resourcepacks"
+                && entry.file_type()?.is_file()
+                && entry.file_name() == std::ffi::OsStr::new(&name)
+                && name.to_ascii_lowercase().ends_with(".zip")
+            {
+                direct_packs.push(entry.path());
+                continue;
+            }
             let staged = stage.join(receipt.packs.len().to_string());
-            let digest = pack_digest(&entry.path(), Some(&staged))
+            let copied = pack_digest(&entry.path(), Some(&staged))
                 .with_context(|| format!("prepare shared pack {}", entry.path().display()))?;
+            ensure!(
+                copied == digest,
+                "shared pack changed while preparing: {name}"
+            );
             receipt.packs.push(Pack {
                 kind: kind.into(),
                 name,
@@ -250,7 +276,7 @@ fn prepare(instance: &Path, stage: &Path, pool: &Path) -> Result<()> {
         }
     }
     if receipt.packs.is_empty() {
-        return Ok(());
+        return Ok(direct_packs);
     }
     let journal = receipt_path(instance)?;
     write_json(&journal, &receipt)?;
@@ -267,21 +293,43 @@ fn prepare(instance: &Path, stage: &Path, pool: &Path) -> Result<()> {
                 .with_context(|| format!("publish shared pack {}", target.display()));
         }
     }
-    Ok(())
+    Ok(direct_packs)
 }
 
 pub(crate) fn with_packs<T>(
     instance: &Path,
     view: &Path,
-    launch: impl FnOnce() -> Result<T>,
+    direct: bool,
+    launch: impl FnOnce(Option<(&Path, &Path)>) -> Result<T>,
 ) -> Result<T> {
     cleanup(instance)?;
     let Some(pool) = current()? else {
-        return launch();
+        return launch(None);
     };
     let stage = tempfile::Builder::new().prefix("packs-").tempdir_in(view)?;
-    prepare(instance, stage.path(), &pool)?;
-    let result = launch();
+    let packs = prepare(instance, stage.path(), &pool, direct)?;
+    let result = (|| {
+        if packs.is_empty() {
+            return launch(None);
+        }
+        use std::io::Write;
+        let list = view.join("resourcepacks.list");
+        let mut file = File::create_new(&list)?;
+        for pack in packs {
+            writeln!(
+                file,
+                "{}",
+                pack.to_str().context("non-Unicode resource pack path")?
+            )?;
+        }
+        drop(file);
+        let agent = view.join("chulch-packs.jar");
+        fs::write(
+            &agent,
+            include_bytes!(concat!(env!("OUT_DIR"), "/chulch-packs.jar")),
+        )?;
+        launch(Some((&agent, &list)))
+    })();
     cleanup(instance)?;
     result
 }
@@ -306,16 +354,26 @@ mod tests {
         fs::create_dir_all(b.join("game"))?;
         fs::write(local.join("材质 A.zip"), b"local")?;
         fs::write(local.join("材质 A (shared).zip"), b"another local")?;
+        fs::write(local.join("private.zip"), b"already here")?;
+        fs::write(pool.join("resourcepacks/renamed.zip"), b"already here")?;
+        fs::write(
+            pool.join("resourcepacks/renamed-again.zip"),
+            b"already here",
+        )?;
 
         for instance in [&a, &b] {
             let stage = tempfile::tempdir_in(tmp.path())?;
-            prepare(instance, stage.path(), &pool)?;
+            prepare(instance, stage.path(), &pool, false)?;
             assert_eq!(
                 fs::read(instance.join("game/shaderpacks/Sky/shaders/test.fsh"))?,
                 b"shader"
             );
         }
         let alias = local.join("材质 A (shared 2).zip");
+        assert!(!local.join("renamed.zip").exists());
+        assert!(!local.join("renamed-again.zip").exists());
+        assert!(b.join("game/resourcepacks/renamed-again.zip").is_file());
+        assert!(!b.join("game/resourcepacks/renamed.zip").exists());
         assert_eq!(fs::read(&alias)?, b"shared");
         assert_eq!(
             fs::read(b.join("game/resourcepacks/材质 A.zip"))?,
@@ -336,7 +394,7 @@ mod tests {
 
         fs::write(source, b"updated")?;
         let stage = tempfile::tempdir_in(tmp.path())?;
-        prepare(&b, stage.path(), &pool)?;
+        prepare(&b, stage.path(), &pool, false)?;
         assert_eq!(
             fs::read(b.join("game/resourcepacks/材质 A.zip"))?,
             b"updated"

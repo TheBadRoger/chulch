@@ -1,3 +1,4 @@
+pub mod curse_cache;
 pub(crate) mod distribution;
 pub mod installed;
 pub(crate) mod loader;

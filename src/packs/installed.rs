@@ -514,6 +514,7 @@ pub fn import(
     }
     for target in required {
         recipe.pack_files.push(PackFile {
+            prepared: None,
             role: if target.starts_with("mods/") {
                 PackRole::Mod
             } else {

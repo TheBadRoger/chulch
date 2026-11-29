@@ -5,25 +5,42 @@ use serde::{Deserialize, Serialize};
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
-    pub(super) jvm: Jvm,
-    pub(super) game: Game,
+    pub(crate) jvm: Jvm,
+    pub(crate) game: Game,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Jvm {
+pub(crate) struct Jvm {
+    pub(crate) java: Option<std::path::PathBuf>,
     min_memory: Option<String>,
     max_memory: Option<String>,
+    #[serde(with = "super::words")]
     pub(super) extra: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Game {
+pub(crate) struct Game {
     width: Option<u32>,
     height: Option<u32>,
     fullscreen: Option<bool>,
+    #[serde(with = "super::words")]
     pub(super) extra: Vec<String>,
+}
+
+pub(crate) fn migrate_extra(table: &mut toml::Table, keys: &[&str]) -> Result<bool> {
+    let mut changed = false;
+    for &key in keys {
+        if let Some(extra) = table.get_mut(key).and_then(|v| v.get_mut("extra"))
+            && extra.is_array()
+        {
+            let args: Vec<String> = extra.clone().try_into()?;
+            *extra = toml::Value::String(super::words::join(&args));
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 fn memory_bytes(key: &str, value: &str) -> Result<u64> {
@@ -60,15 +77,23 @@ impl Settings {
         }
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
-        let min = self
-            .jvm
+    pub(crate) fn validate(&self) -> Result<()> {
+        Self::validate_groups(&self.jvm, &self.game)
+    }
+
+    pub(crate) fn validate_groups(jvm: &Jvm, game: &Game) -> Result<()> {
+        if let Some(java) = &jvm.java {
+            ensure!(
+                java.is_absolute(),
+                "jvm.java must be an absolute executable path"
+            );
+        }
+        let min = jvm
             .min_memory
             .as_deref()
             .map(|s| memory_bytes("min_memory", s))
             .transpose()?;
-        let max = self
-            .jvm
+        let max = jvm
             .max_memory
             .as_deref()
             .map(|s| memory_bytes("max_memory", s))
@@ -77,18 +102,16 @@ impl Settings {
             !matches!((min, max), (Some(a), Some(b)) if a > b),
             "jvm.min_memory exceeds jvm.max_memory"
         );
-        for (key, value) in [("width", self.game.width), ("height", self.game.height)] {
+        for (key, value) in [("width", game.width), ("height", game.height)] {
             ensure!(
                 value.is_none_or(|n| n > 0 && n <= i32::MAX as u32),
                 "game.{key} must be a positive 32-bit integer"
             );
         }
         ensure!(
-            !self
-                .jvm
-                .extra
+            !jvm.extra
                 .iter()
-                .chain(&self.game.extra)
+                .chain(&game.extra)
                 .any(|s| s.contains('\0')),
             "Arguments cannot contain NUL"
         );
@@ -97,10 +120,25 @@ impl Settings {
 
     pub(super) fn template(&self) -> Result<String> {
         Ok(format!(
-            "[jvm]\n# min_memory = \"1G\"\n# max_memory = \"4G\"\n{}\n[game]\n# width = 1280\n# height = 720\n# fullscreen = true\n{}",
+            "[jvm]\n# java = 'C:\\Java\\bin\\java.exe'\n# min_memory = \"1G\"\n# max_memory = \"4G\"\n{}\n[game]\n# width = 1280\n# height = 720\n# fullscreen = true\n{}",
             toml::to_string_pretty(&self.jvm)?,
             toml::to_string_pretty(&self.game)?
         ))
+    }
+
+    pub(crate) fn inherit(&mut self, defaults: Self) -> Result<()> {
+        self.jvm.min_memory = self.jvm.min_memory.take().or(defaults.jvm.min_memory);
+        self.jvm.max_memory = self.jvm.max_memory.take().or(defaults.jvm.max_memory);
+        self.game.width = self.game.width.or(defaults.game.width);
+        self.game.height = self.game.height.or(defaults.game.height);
+        self.game.fullscreen = self.game.fullscreen.or(defaults.game.fullscreen);
+        let mut jvm = defaults.jvm.extra;
+        jvm.append(&mut self.jvm.extra);
+        self.jvm.extra = jvm;
+        let mut game = defaults.game.extra;
+        game.append(&mut self.game.extra);
+        self.game.extra = game;
+        self.validate()
     }
 
     pub(crate) fn resolve(

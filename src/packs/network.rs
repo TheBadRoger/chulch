@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ring::digest::{self, SHA1_FOR_LEGACY_USE_ONLY, SHA512};
 use serde::de::DeserializeOwned;
 use std::{
-    env, fs,
+    fs,
     io::{Read, Write},
     path::Path,
     time::Duration,
@@ -11,29 +11,20 @@ use tempfile::NamedTempFile;
 
 pub(crate) const MAX_FILE: u64 = 512 * 1024 * 1024;
 const META: u64 = 16 * 1024 * 1024;
-const BMCLAPI: &str = "https://bmclapi2.bangbang93.com";
+use crate::settings::Mirrors;
 
 pub(crate) struct Network {
     agent: ureq::Agent,
-    mirror: String,
+    mirrors: Mirrors,
+    trace_downloads: bool,
 }
 
 impl Network {
     pub fn new() -> Result<Self> {
-        let mirror = env::var("CHULCH_MIRROR")
-            .or_else(|_| env::var("MCDOCKER_MIRROR"))
-            .unwrap_or_else(|_| BMCLAPI.into());
-        let mirror = mirror.trim_end_matches('/');
-        let uri: ureq::http::Uri = mirror.parse().context("invalid CHULCH_MIRROR")?;
-        ensure!(
-            uri.scheme_str() == Some("https")
-                && uri.authority().is_some_and(|a| !a.as_str().contains('@'))
-                && uri.query().is_none()
-                && !mirror.contains('#'),
-            "CHULCH_MIRROR must be an HTTPS base URL"
-        );
+        let settings = crate::settings::load()?;
         Ok(Self {
-            mirror: mirror.to_owned(),
+            mirrors: settings.mirrors,
+            trace_downloads: settings.trace_downloads,
             agent: ureq::Agent::config_builder()
                 .https_only(true)
                 .timeout_connect(Some(Duration::from_secs(15)))
@@ -44,8 +35,16 @@ impl Network {
                 .into(),
         })
     }
-    pub fn maven_mirror(&self) -> String {
-        format!("{}/maven/", self.mirror)
+    pub fn maven_mirror(&self) -> Option<String> {
+        self.mirrors
+            .game
+            .first()
+            .filter(|base| *base != "official")
+            .map(|base| format!("{base}/maven/"))
+    }
+
+    pub fn java_urls(&self, url: &str, relative: Option<&str>) -> Vec<String> {
+        source_urls(&self.mirrors.java, url, relative)
     }
     fn body(&self, url: &str) -> Result<ureq::Body> {
         let uri: ureq::http::Uri = url.parse().context("invalid download URL")?;
@@ -131,10 +130,7 @@ impl Network {
             }
             match result {
                 Ok(()) => {
-                    if (index > 0
-                        || env::var_os("CHULCH_TRACE_DOWNLOADS")
-                            .or_else(|| env::var_os("MCDOCKER_TRACE_DOWNLOADS"))
-                            .is_some())
+                    if (index > 0 || self.trace_downloads)
                         && let Ok(uri) = url.parse::<ureq::http::Uri>()
                     {
                         eprintln!("Downloaded from {}", uri.host().unwrap_or("upstream"));
@@ -156,7 +152,7 @@ impl Network {
         size: Option<u64>,
         sha1: Option<&str>,
     ) -> Result<()> {
-        let mut urls = game_urls(url, sha1.is_some(), &self.mirror);
+        let mut urls = game_urls(url, sha1.is_some(), &self.mirrors.game, None);
         if sha1.is_some()
             && let Some(path) = url.strip_prefix("https://libraries.minecraft.net/")
         {
@@ -175,12 +171,10 @@ impl Network {
     ) -> Result<()> {
         let mut candidates = Vec::new();
         for url in urls {
-            if (sha1.is_some() || sha512.is_some())
-                && let Some(mirror) = mod_mirror(url)
-            {
-                candidates.push(mirror);
-            }
-            candidates.push(url.clone());
+            let path = (sha1.is_some() || sha512.is_some())
+                .then(|| mod_path(url))
+                .flatten();
+            candidates.extend(source_urls(&self.mirrors.mods, url, path.as_deref()));
         }
         self.download(&candidates, dest, Some(size), sha1, sha512)
     }
@@ -201,22 +195,35 @@ impl Network {
             Some(distribution) => checksum(distribution).or_else(|_| checksum(url))?,
             None => checksum(url)?,
         };
-        let mut urls = game_urls(url, true, &self.mirror);
-        if loader == crate::Loader::NeoForge {
-            urls.insert(
-                0,
-                format!(
-                    "{}/neoforge/version/{version}/download/installer.jar",
-                    self.mirror
-                ),
-            );
-        }
+        let installer = (loader == crate::Loader::NeoForge)
+            .then(|| format!("neoforge/version/{version}/download/installer.jar"));
+        let urls = game_urls(url, true, &self.mirrors.game, installer.as_deref());
         self.download(&urls, dest, None, Some(&hash), None)
     }
 }
 
-fn game_urls(url: &str, verified: bool, base: &str) -> Vec<String> {
-    let mut urls = vec![];
+fn source_urls(sources: &[String], origin: &str, path: Option<&str>) -> Vec<String> {
+    let Some(path) = path else {
+        return vec![origin.to_owned()];
+    };
+    sources
+        .iter()
+        .map(|base| {
+            if base == "official" {
+                origin.to_owned()
+            } else {
+                format!("{base}/{path}")
+            }
+        })
+        .collect()
+}
+
+fn game_urls(
+    url: &str,
+    verified: bool,
+    sources: &[String],
+    installer: Option<&str>,
+) -> Vec<String> {
     if verified && !url.contains(['?', '#']) {
         for (prefix, route) in [
             ("https://piston-data.mojang.com/", "/"),
@@ -228,30 +235,40 @@ fn game_urls(url: &str, verified: bool, base: &str) -> Vec<String> {
             ("https://maven.neoforged.net/releases/", "/maven/"),
         ] {
             if let Some(suffix) = url.strip_prefix(prefix) {
-                urls.push(format!("{base}{route}{suffix}"));
-                break;
+                let path = format!("{}{suffix}", route.trim_start_matches('/'));
+                let mut urls = vec![];
+                for base in sources {
+                    if base == "official" {
+                        urls.push(url.to_owned());
+                        if let Some(path) =
+                            url.strip_prefix("https://maven.neoforged.net/releases/")
+                        {
+                            urls.push(format!("https://neoforged.forgecdn.net/releases/{path}"));
+                        }
+                    } else {
+                        if let Some(path) = installer {
+                            urls.push(format!("{base}/{path}"));
+                        }
+                        urls.push(format!("{base}/{path}"));
+                    }
+                }
+                return urls;
             }
         }
-        if let Some(path) = url.strip_prefix("https://maven.neoforged.net/releases/") {
-            urls.push(format!("https://neoforged.forgecdn.net/releases/{path}"));
-        }
     }
-    urls.push(url.to_owned());
-    urls
+    vec![url.to_owned()]
 }
 
-fn mod_mirror(url: &str) -> Option<String> {
+fn mod_path(url: &str) -> Option<String> {
     if url.contains(['?', '#']) {
         return None;
     }
-    let path = url
-        .strip_prefix("https://cdn.modrinth.com/data/")
+    url.strip_prefix("https://cdn.modrinth.com/data/")
         .map(|p| format!("data/{p}"))
         .or_else(|| {
             url.strip_prefix("https://edge.forgecdn.net/files/")
                 .map(|p| format!("files/{p}"))
-        })?;
-    Some(format!("https://mod.mcimirror.top/{path}"))
+        })
 }
 
 fn transient(error: &anyhow::Error) -> bool {
@@ -357,28 +374,46 @@ mod mirror_tests {
     #[test]
     fn mod_routes_only_cover_public_cdn_paths() {
         assert_eq!(
-            mod_mirror("https://cdn.modrinth.com/data/abc/file.jar").as_deref(),
-            Some("https://mod.mcimirror.top/data/abc/file.jar")
+            mod_path("https://cdn.modrinth.com/data/abc/file.jar").as_deref(),
+            Some("data/abc/file.jar")
         );
         assert_eq!(
-            mod_mirror("https://edge.forgecdn.net/files/1/2/m.jar").as_deref(),
-            Some("https://mod.mcimirror.top/files/1/2/m.jar")
+            mod_path("https://edge.forgecdn.net/files/1/2/m.jar").as_deref(),
+            Some("files/1/2/m.jar")
         );
         for url in [
             "https://api.curseforge.com/v1/mods/1",
             "https://mediafilez.forgecdn.net/files/1/x.jar",
             "https://cdn.modrinth.com/data/x.jar?token=abc",
         ] {
-            assert!(mod_mirror(url).is_none());
+            assert!(mod_path(url).is_none());
         }
+    }
+
+    #[test]
+    fn official_can_be_selected_first_or_alone() {
+        let url = "https://libraries.minecraft.net/lib.jar";
+        let official = vec![String::from("official")];
+        assert_eq!(game_urls(url, true, &official, None), [url]);
+        let sources = vec!["official".into(), "https://mirror.example".into()];
+        assert_eq!(
+            game_urls(url, true, &sources, None),
+            [url, "https://mirror.example/maven/lib.jar"]
+        );
+        assert_eq!(
+            source_urls(&sources, url, Some("file")),
+            [url, "https://mirror.example/file"]
+        );
+        assert_eq!(source_urls(&sources, url, None), [url]);
     }
 
     #[test]
     fn verified_public_files_prefer_the_configured_mirror_and_keep_the_origin() {
         let base = "https://mirror.example/minecraft";
+        let sources = [base.to_owned(), "official".into()];
         let url = "https://resources.download.minecraft.net/ab/abcdef";
         assert_eq!(
-            game_urls(url, true, base),
+            game_urls(url, true, &sources, None),
             [format!("{base}/assets/ab/abcdef"), url.to_owned()]
         );
         for upstream in [
@@ -387,25 +422,25 @@ mod mirror_tests {
         ] {
             let url = format!("{upstream}group/artifact.jar");
             assert_eq!(
-                game_urls(&url, true, base),
+                game_urls(&url, true, &sources, None),
                 [format!("{base}/maven/group/artifact.jar"), url]
             );
         }
         let neo = "https://maven.neoforged.net/releases/group/tool.jar";
         assert_eq!(
-            game_urls(neo, true, base),
+            game_urls(neo, true, &sources, None),
             [
                 format!("{base}/maven/group/tool.jar"),
-                "https://neoforged.forgecdn.net/releases/group/tool.jar".to_owned(),
-                neo.to_owned()
+                neo.to_owned(),
+                "https://neoforged.forgecdn.net/releases/group/tool.jar".to_owned()
             ]
         );
-        assert_eq!(game_urls(url, false, base), [url]);
+        assert_eq!(game_urls(url, false, &sources, None), [url]);
         for url in [
             "https://cdn.modrinth.com/data/a.jar",
             "https://libraries.minecraft.net/a.jar?signature=123",
         ] {
-            assert_eq!(game_urls(url, true, base), [url]);
+            assert_eq!(game_urls(url, true, &sources, None), [url]);
         }
     }
 }

@@ -53,15 +53,7 @@ fn candidates(words: Vec<String>) -> Result<Vec<CompletionCandidate>> {
             .collect()
     });
     let mut cli = Cli::command();
-    for name in [
-        "use",
-        "config",
-        "info",
-        "java",
-        "launch",
-        "uninstall",
-        "quick",
-    ] {
+    for name in ["use", "info", "java", "launch", "uninstall", "quick"] {
         let arg = if name == "quick" { "id_or_world" } else { "id" };
         cli = cli.mut_subcommand(name, |cmd| {
             cmd.mut_args(|a| {
@@ -73,6 +65,12 @@ fn candidates(words: Vec<String>) -> Result<Vec<CompletionCandidate>> {
             })
         });
     }
+    cli = cli.mut_subcommand("instance", |mut cmd| {
+        for name in ["config", "share-mods", "private-mods"] {
+            cmd = cmd.mut_subcommand(name, |sub| sub.mut_arg("id", |a| a.add(instances.clone())));
+        }
+        cmd
+    });
     cli = cli.mut_subcommand("args", |cmd| {
         cmd.mut_subcommand("clear", |clear| clear.mut_arg("id", |a| a.add(instances)))
     });

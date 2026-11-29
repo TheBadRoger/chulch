@@ -1,4 +1,5 @@
 pub(crate) mod archive;
+pub(crate) mod assets;
 pub(crate) mod paths;
 pub(crate) mod store;
 

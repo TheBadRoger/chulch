@@ -33,7 +33,7 @@ pub struct Verification {
 }
 
 // Install and uninstall take this lock exclusively. An empty workspace has no lock yet.
-fn read_lock(root: &Path) -> Result<Option<File>> {
+pub(crate) fn read_lock(root: &Path) -> Result<Option<File>> {
     match File::open(paths::under(root, "store.lock")?) {
         Ok(file) => {
             file.lock_shared()?;
@@ -112,9 +112,26 @@ pub fn verify(root: &Path) -> Result<Verification> {
     let _lock = read_lock(root)?;
     let ids = instance_ids(root)?;
     let Inventory {
-        objects,
+        mut objects,
         mut issues,
     } = Inventory::load(root, &ids)?;
+    for (ids, cached) in crate::curse_cache::load(root)? {
+        let name = format!("curseforge:{ids}");
+        let object = objects
+            .entry(cached.blob.sha256.clone())
+            .or_insert_with(|| Object {
+                blob: cached.blob.clone(),
+                target: name.clone(),
+                instances: BTreeSet::new(),
+            });
+        if object.blob.size != cached.blob.size {
+            issues.push(Issue {
+                file: name,
+                instances: vec![],
+                reason: "conflicting cached size".into(),
+            });
+        }
+    }
     let checked_objects = objects.len();
     for (hash, object) in objects {
         if let Err(error) = store::copy_checked(root, &object.blob, io::sink()) {
@@ -140,10 +157,15 @@ pub struct Usage {
     pub saved_bytes: u64,
     pub private_bytes_by_instance: BTreeMap<String, u64>,
     pub runtime_copy_bytes: u64,
+    pub manual_bytes: u64,
+    pub pack_bytes: u64,
+    pub backup_bytes: u64,
+    pub other_bytes: u64,
+    pub workspace_bytes: u64,
 }
 
 // Private directories may contain junctions and files that disappear while the game runs.
-fn tree_bytes(path: &Path) -> Result<u64> {
+fn tree_bytes(path: &Path, mut on_file: impl FnMut(&Path, u64)) -> Result<u64> {
     let mut pending = vec![path.to_owned()];
     let mut bytes = 0;
     while let Some(path) = pending.pop() {
@@ -156,6 +178,7 @@ fn tree_bytes(path: &Path) -> Result<u64> {
             continue;
         }
         if meta.is_file() {
+            on_file(&path, meta.len());
             bytes += meta.len();
         } else if meta.is_dir() {
             let entries = match fs::read_dir(&path) {
@@ -171,10 +194,8 @@ fn tree_bytes(path: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-pub fn usage(root: &Path) -> Result<Usage> {
-    let _lock = read_lock(root)?;
-    let ids = instance_ids(root)?;
-    let index = Inventory::load(root, &ids)?;
+fn checked_inventory(root: &Path, ids: &[String]) -> Result<Inventory> {
+    let index = Inventory::load(root, ids)?;
     if let Some(issue) = index.issues.first() {
         bail!(
             "cannot determine usage for {}: {}: {} (run verify for details)",
@@ -183,10 +204,66 @@ pub fn usage(root: &Path) -> Result<Usage> {
             issue.reason
         );
     }
-    let mut usage = Usage {
-        store_bytes: tree_bytes(&paths::under(root, "store/blobs/sha256")?)?,
-        ..Usage::default()
-    };
+    Ok(index)
+}
+
+pub struct InstanceSizes {
+    pub info: crate::InstanceInfo,
+    pub mod_count: usize,
+    pub layer_bytes: u64,
+    pub content_bytes: u64,
+}
+
+pub fn list_sizes(root: &Path) -> Result<Vec<InstanceSizes>> {
+    let _lock = read_lock(root)?;
+    let ids = instance_ids(root)?;
+    let inventory = checked_inventory(root, &ids)?;
+    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
+    for object in inventory.objects.into_values() {
+        for id in object.instances {
+            let size = sizes.entry(id).or_default();
+            *size = size
+                .checked_add(object.blob.size)
+                .context("layer size overflow")?;
+        }
+    }
+    ids.into_iter()
+        .map(|id| {
+            let info = crate::info(root, &id)?;
+            let mods = info.game.join("mods");
+            let dir = instance(root, &id)?;
+            let g = generation(root, &dir)?;
+            let pack = store::record(
+                root,
+                "layers",
+                g.layers.get(2).context("missing pack layer")?,
+            )?;
+            let mut mod_count = crate::instances::shared_mods::active(root, &dir, &g, &pack)?.len();
+            let content_bytes = tree_bytes(&info.game, |path, _| {
+                if path.parent() == Some(mods.as_path())
+                    && !crate::instances::shared_mods::owned_bridge(path)
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                {
+                    mod_count += 1;
+                }
+            })?;
+            Ok(InstanceSizes {
+                layer_bytes: sizes.remove(&id).unwrap_or_default(),
+                content_bytes,
+                mod_count,
+                info,
+            })
+        })
+        .collect()
+}
+
+pub fn usage(root: &Path) -> Result<Usage> {
+    let _lock = read_lock(root)?;
+    let ids = instance_ids(root)?;
+    let index = checked_inventory(root, &ids)?;
+    let mut usage = Usage::default();
     for object in index.objects.values() {
         usage.referenced_bytes = usage
             .referenced_bytes
@@ -203,18 +280,37 @@ pub fn usage(root: &Path) -> Result<Usage> {
             .checked_add(saved)
             .context("shared size overflow")?;
     }
-    for id in ids {
-        let bytes = tree_bytes(&paths::under(&instance(root, &id)?, "game")?)?;
-        usage.private_bytes_by_instance.insert(id, bytes);
-    }
-    let work = paths::under(root, "work")?;
-    if work.try_exists()? {
-        for entry in fs::read_dir(work)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with("run-") {
-                usage.runtime_copy_bytes += tree_bytes(&entry.path())?;
-            }
+    usage.private_bytes_by_instance = ids.into_iter().map(|id| (id, 0)).collect();
+    usage.workspace_bytes = tree_bytes(root, |path, len| {
+        let rel = path.strip_prefix(root).expect("walked below workspace");
+        if rel.starts_with("store/blobs/sha256")
+            || rel.starts_with("store/assets")
+            || rel.starts_with("store/libraries")
+        {
+            usage.store_bytes += len;
+        } else if rel.starts_with(crate::curse_cache::MANUAL) {
+            usage.manual_bytes += len;
+        } else if rel.starts_with("packs") {
+            usage.pack_bytes += len;
+        } else if rel.starts_with("removed") {
+            usage.backup_bytes += len;
+        } else if let Ok(rest) = rel.strip_prefix("instances")
+            && let mut parts = rest.iter()
+            && let Some(id) = parts.next().and_then(|id| id.to_str())
+            && parts.next() == Some("game".as_ref())
+            && let Some(bytes) = usage.private_bytes_by_instance.get_mut(id)
+        {
+            *bytes += len;
+        } else if let Ok(rest) = rel.strip_prefix("work")
+            && rest
+                .iter()
+                .next()
+                .is_some_and(|dir| dir.to_string_lossy().starts_with("run-"))
+        {
+            usage.runtime_copy_bytes += len;
+        } else {
+            usage.other_bytes += len;
         }
-    }
+    })?;
     Ok(usage)
 }

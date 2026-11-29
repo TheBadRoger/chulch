@@ -1,25 +1,21 @@
 use crate::{instances::generation, instances::instance, storage::lock, storage::paths::under};
-mod options;
+pub(crate) mod options;
+pub(crate) mod words;
 use anyhow::{Context, Result, bail, ensure};
 use options::Settings;
 use std::{
-    env, fs,
+    fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::Command,
 };
 
-fn open_editor(path: &Path) -> Result<()> {
-    let configured = ["VISUAL", "EDITOR"]
-        .into_iter()
-        .filter_map(env::var_os)
-        .find(|value| !value.is_empty());
+pub(crate) fn open_editor(path: &Path, configured: Option<&str>) -> Result<()> {
     if let Some(value) = configured {
         let mut command = if Path::new(&value).is_file() {
             Command::new(value)
         } else {
-            let text = value.to_str().context("Invalid editor command")?;
-            let words = shlex::split(text).context("Unbalanced quotes in editor command")?;
+            let words = words::split(value).context("Invalid editor command")?;
             let (program, args) = words.split_first().context("Empty editor command")?;
             let mut command = Command::new(program);
             command.args(args);
@@ -44,10 +40,10 @@ fn open_editor(path: &Path) -> Result<()> {
             }
         }
     }
-    bail!("No text editor found. Set VISUAL or EDITOR to an installed editor.")
+    bail!("No text editor found. Set editor in launcher.toml to an installed editor.")
 }
 
-fn contents(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn contents(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -98,10 +94,49 @@ impl Source {
     }
 }
 
-fn toml_table(bytes: &[u8]) -> Result<toml::Table> {
+pub(crate) fn toml_table(bytes: &[u8]) -> Result<toml::Table> {
     Ok(toml::from_str(
         std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}'),
     )?)
+}
+
+// Keep comments (including disabled settings) when upgrading ordinary editor templates.
+// For less common TOML spellings, fall back to serializing the validated target table.
+pub(crate) fn migrated_text(bytes: &[u8], expected: &toml::Table) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct OldExtra {
+        extra: toml::Spanned<Vec<String>>,
+    }
+
+    let original = toml_table(bytes)?;
+    let nested = original
+        .get("game-default")
+        .is_some_and(|g| g.get("jvm").is_some() || g.get("game").is_some());
+    let mut out = String::new();
+    for line in std::str::from_utf8(bytes)?.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("[game-default.jvm]") {
+            out.push_str(&line.replacen("[game-default.jvm]", "[jvm-default]", 1));
+        } else if trimmed.starts_with("[game-default.game]") {
+            out.push_str(&line.replacen("[game-default.game]", "[game-default]", 1));
+        } else if nested && trimmed.starts_with("[game-default]") {
+            out.push_str(&line.replacen("[game-default]", "", 1));
+        } else if trimmed.starts_with("extra")
+            && let Ok(old) = toml::from_str::<OldExtra>(line)
+        {
+            let mut edited = line.to_owned();
+            let value = toml::Value::String(words::join(old.extra.get_ref())).to_string();
+            edited.replace_range(old.extra.span(), &value);
+            out.push_str(&edited);
+        } else {
+            out.push_str(line);
+        }
+    }
+    if toml_table(out.as_bytes()).ok().as_ref() == Some(expected) {
+        Ok(out)
+    } else {
+        Ok(toml::to_string_pretty(expected)?)
+    }
 }
 
 fn flat(table: &toml::Table) -> bool {
@@ -121,13 +156,11 @@ pub(crate) fn replace_groups(
     jvm: Option<Vec<String>>,
     game: Option<Vec<String>>,
 ) -> Result<()> {
-    let mut settings = if jvm.is_some() && game.is_some() {
-        Settings::default()
-    } else {
-        read_settings(dir)?
-    };
+    let mut settings = read_settings(dir)?;
     if let Some(extra) = jvm {
+        let java = settings.jvm.java.take();
         settings.jvm = options::Jvm::default();
+        settings.jvm.java = java;
         settings.jvm.extra = extra;
     }
     if let Some(extra) = game {
@@ -160,12 +193,21 @@ pub fn edit(root: &Path, id: &str) -> Result<PathBuf> {
         .into_temp_path();
     match &before {
         Source::Toml(bytes) => {
-            let migrated = toml_table(bytes)
-                .ok()
-                .filter(flat)
-                .and_then(|_| before.settings().ok())
-                .map(|settings| settings.template())
-                .transpose()?;
+            let migrated = if let Ok(mut table) = toml_table(bytes) {
+                if flat(&table) {
+                    before
+                        .settings()
+                        .ok()
+                        .map(|settings| settings.template())
+                        .transpose()?
+                } else if options::migrate_extra(&mut table, &["jvm", "game"]).unwrap_or(false) {
+                    Some(migrated_text(bytes, &table)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             fs::write(
                 &draft,
                 migrated.as_deref().map(str::as_bytes).unwrap_or(bytes),
@@ -173,11 +215,16 @@ pub fn edit(root: &Path, id: &str) -> Result<PathBuf> {
         }
         _ => fs::write(&draft, before.settings()?.template()?)?,
     }
-    open_editor(&draft)?;
+    open_editor(&draft, crate::settings::load()?.editor.as_deref())?;
 
     crate::storage::paths::no_link(&draft)?;
     let validate = || -> Result<()> {
-        let settings: Settings = toml_table(&fs::read(&draft)?)?.try_into()?;
+        let bytes = fs::read(&draft)?;
+        let mut table = toml_table(&bytes)?;
+        if options::migrate_extra(&mut table, &["jvm", "game"])? {
+            fs::write(&draft, migrated_text(&bytes, &table)?)?;
+        }
+        let settings: Settings = table.try_into()?;
         settings.validate()
     };
     validate().context("Invalid launch configuration (TOML)")?;
@@ -187,7 +234,7 @@ pub fn edit(root: &Path, id: &str) -> Result<PathBuf> {
     let path = under(&dir, FILE_NAME)?;
     ensure!(
         fs::read(under(&dir, "profile.json")?)? == profile && Source::load(&dir)? == before,
-        "The instance or its configuration changed while editing. Run config again."
+        "The instance or its configuration changed while editing. Run chulch instance config again."
     );
     fs::File::options().write(true).open(&draft)?.sync_all()?;
     draft.persist(&path)?;

@@ -3,6 +3,7 @@ use crate::{
         self,
         install::{install, separate_source},
     },
+    packs::curse_cache::{self, Cached},
     packs::metadata::{self, Layer, PackFile, PackRole, Recipe},
     packs::network::{MAX_FILE, Network, transfer},
     storage::paths::{component, hash_id, under},
@@ -101,6 +102,8 @@ fn public_url(url: &str) -> Option<String> {
 }
 
 struct Input<'a> {
+    root: &'a Path,
+    offline: bool,
     zip: ZipArchive<File>,
     entries: BTreeMap<String, usize>,
     files: BTreeMap<String, PackFile>,
@@ -168,6 +171,7 @@ impl Input<'_> {
             self.insert(
                 target.clone(),
                 PackFile {
+                    prepared: None,
                     source,
                     target,
                     origin: Some(path),
@@ -242,6 +246,11 @@ impl Input<'_> {
                     Some(&f.hashes.sha512),
                 )?;
             } else {
+                ensure!(
+                    !self.offline,
+                    "offline install needs --manual for {}",
+                    f.path
+                );
                 self.net
                     .mod_file(
                         &f.downloads,
@@ -260,6 +269,7 @@ impl Input<'_> {
             self.insert(
                 path.clone(),
                 PackFile {
+                    prepared: None,
                     source,
                     target: path,
                     origin: Some(origin),
@@ -275,6 +285,79 @@ impl Input<'_> {
         self.overrides("overrides")?;
         self.overrides("client-overrides")?;
         Ok(recipe)
+    }
+    fn obtain_curse(
+        &mut self,
+        ids: &str,
+        f: &CurseRef,
+        api_key: Option<&str>,
+        local: Option<(String, PathBuf)>,
+        dest: &Path,
+    ) -> Result<Cached> {
+        let metadata = api_key
+            .map(|key| self.net.curse_file::<ApiResponse>(f.project, f.file, key))
+            .transpose()?
+            .map(|r| r.data);
+        if let Some(m) = &metadata {
+            ensure!(
+                m.id == f.file && m.mod_id == f.project,
+                "CurseForge file identity mismatch"
+            );
+        }
+        let sha1 = metadata
+            .as_ref()
+            .and_then(|m| m.hashes.iter().find(|h| h.algo == 1))
+            .map(|h| h.value.to_ascii_lowercase());
+        if let Some(m) = &metadata {
+            ensure!(
+                m.hashes.is_empty() || sha1.is_some(),
+                "unsupported source checksum for CurseForge {ids}"
+            );
+        }
+        let help = format!(
+            "missing CurseForge {ids}: set curseforge_api_key in launcher.toml or supply --manual <dir> with {ids}/<filename>.jar or .zip"
+        );
+        let source_urls: Vec<String> = metadata
+            .as_ref()
+            .and_then(|m| m.download_url.as_deref())
+            .and_then(public_url)
+            .into_iter()
+            .collect();
+        let (name, size) = if let Some((name, path)) = local {
+            let size = metadata
+                .as_ref()
+                .map(|m| m.file_length)
+                .unwrap_or(fs::metadata(&path)?.len());
+            if let Some(m) = &metadata {
+                ensure!(m.file_name == name, "unexpected file name for {ids}");
+            }
+            self.reserve(size)?;
+            transfer(
+                File::open(path)?,
+                File::create_new(dest)?,
+                Some(size),
+                sha1.as_deref(),
+                None,
+            )?;
+            (name, size)
+        } else {
+            let m = metadata.context(help.clone())?;
+            let url = m.download_url.context(help)?;
+            self.reserve(m.file_length)?;
+            self.net
+                .mod_file(&[url], dest, m.file_length, sha1.as_deref(), None)?;
+            (m.file_name, m.file_length)
+        };
+        component(&name)?;
+        let folder = curse_cache::Folder::detect(&name, dest)?;
+        let blob = store::ingest(self.root, dest, sha1.as_deref(), Some(size))?;
+        Ok(Cached {
+            name,
+            folder,
+            blob,
+            sha1,
+            source_urls,
+        })
     }
     fn curse(&mut self) -> Result<Recipe> {
         let pack: Curse = self.json("manifest.json")?;
@@ -294,9 +377,11 @@ impl Input<'_> {
             _ => bail!("unsupported CurseForge loader {kind}"),
         };
         let recipe = Recipe::installed(&pack.minecraft.version, loader, version)?;
-        let api_key = env::var("CURSEFORGE_API_KEY")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let api_key = crate::settings::load()?
+            .curseforge_api_key
+            .filter(|s| !self.offline && !s.is_empty());
+        let mut cache = curse_cache::load(self.root)?;
+        let previous = cache.len();
         ensure!(
             pack.files.len() <= MAX_ENTRIES,
             "too many CurseForge entries"
@@ -308,107 +393,79 @@ impl Input<'_> {
             let ids = format!("{}/{}", f.project, f.file);
             let supplied = self.manual.map(|dir| under(dir, &ids)).transpose()?;
             let local = if let Some(dir) = supplied.filter(|dir| dir.is_dir()) {
-                let mut jars = vec![];
+                let mut files = vec![];
                 for entry in fs::read_dir(&dir)? {
                     let entry = entry?;
-                    if entry
-                        .path()
-                        .extension()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("jar"))
-                    {
+                    if curse_cache::supported_file(&entry.path()) {
                         let name = entry
                             .file_name()
                             .into_string()
-                            .map_err(|_| anyhow::anyhow!("invalid JAR name"))?;
+                            .map_err(|_| anyhow::anyhow!("invalid supplement filename"))?;
                         let path = under(&dir, &name)?;
-                        ensure!(path.is_file(), "expected a JAR file");
-                        jars.push((name, path));
+                        ensure!(path.is_file(), "expected a regular file");
+                        files.push((name, path));
                     }
                 }
-                ensure!(jars.len() <= 1, "supply exactly one JAR for {ids}");
-                jars.pop()
+                ensure!(files.len() <= 1, "supply exactly one JAR or ZIP for {ids}");
+                files.pop()
             } else {
                 None
             };
-            let metadata = api_key
-                .as_deref()
-                .map(|key| self.net.curse_file::<ApiResponse>(f.project, f.file, key))
-                .transpose()?
-                .map(|r| r.data);
-            if let Some(m) = &metadata {
-                ensure!(
-                    m.id == f.file && m.mod_id == f.project,
-                    "CurseForge file identity mismatch"
-                );
-            }
-            let sha1 = metadata
-                .as_ref()
-                .and_then(|m| m.hashes.iter().find(|h| h.algo == 1))
-                .map(|h| h.value.to_ascii_lowercase());
             let source = format!("curse-{i}");
-            if let Some(m) = &metadata {
-                ensure!(
-                    m.hashes.is_empty() || sha1.is_some(),
-                    "unsupported source checksum for CurseForge {ids}"
-                );
-            }
             let dest = self.scratch.join(&source);
-            let help = format!(
-                "missing CurseForge {ids}: set CURSEFORGE_API_KEY or supply --manual <dir> with {ids}/<filename>.jar"
-            );
-            let source_urls = metadata
-                .as_ref()
-                .and_then(|m| m.download_url.as_deref())
-                .and_then(public_url)
-                .into_iter()
-                .collect();
-            let (name, size) = if let Some((name, path)) = local {
-                let size = metadata
-                    .as_ref()
-                    .map(|m| m.file_length)
-                    .unwrap_or(fs::metadata(&path)?.len());
-                if let Some(m) = &metadata {
-                    ensure!(m.file_name == name, "unexpected file name for {ids}");
+            use std::collections::btree_map::Entry;
+            let cached = match cache.entry(ids.clone()) {
+                Entry::Occupied(entry) => {
+                    let cached = entry.into_mut();
+                    self.reserve(cached.blob.size)?;
+                    if let Some((_, path)) = local {
+                        ensure!(
+                            store::fingerprint(&path)? == cached.blob,
+                            "manual file conflicts with cached CurseForge {ids}: {}",
+                            path.display()
+                        );
+                        if !store::path(self.root, &cached.blob)?.try_exists()? {
+                            let restored = store::ingest(
+                                self.root,
+                                &path,
+                                cached.sha1.as_deref(),
+                                Some(cached.blob.size),
+                            )?;
+                            ensure!(
+                                restored == cached.blob,
+                                "manual file changed while restoring {ids}"
+                            );
+                        }
+                    }
+                    store::copy_checked(self.root, &cached.blob, std::io::sink())
+                        .with_context(|| format!("read cached CurseForge {ids}"))?;
+                    cached
                 }
-                self.reserve(size)?;
-                transfer(
-                    File::open(path)?,
-                    File::create_new(dest)?,
-                    Some(size),
-                    sha1.as_deref(),
-                    None,
-                )?;
-                (name, size)
-            } else {
-                let m = metadata.context(help.clone())?;
-                let url = m.download_url.context(help)?;
-                self.reserve(m.file_length)?;
-                self.net
-                    .mod_file(&[url], &dest, m.file_length, sha1.as_deref(), None)?;
-                (m.file_name, m.file_length)
+                Entry::Vacant(entry) => {
+                    entry.insert(self.obtain_curse(&ids, &f, api_key.as_deref(), local, &dest)?)
+                }
             };
-            component(&name)?;
-            ensure!(
-                name.to_ascii_lowercase().ends_with(".jar"),
-                "unsupported CurseForge non-mod file {ids}"
-            );
-            let target = format!("mods/{name}");
+            let target = format!("{}/{}", cached.folder.path(), cached.name);
             self.insert(
                 target.clone(),
                 PackFile {
+                    prepared: Some(cached.blob.clone()),
                     source,
                     target,
-                    role: PackRole::Mod,
+                    role: PackRole::Override,
                     origin: Some(format!("curseforge:{ids}")),
-                    source_urls,
-                    sha1,
-                    size: Some(size),
+                    source_urls: cached.source_urls.clone(),
+                    sha1: cached.sha1.clone(),
+                    size: Some(cached.blob.size),
                     sha512: None,
                 },
                 false,
             )?;
         }
         self.overrides(pack.overrides.as_deref().unwrap_or("overrides"))?;
+        if cache.len() != previous {
+            curse_cache::save(self.root, &cache)?;
+        }
         Ok(recipe)
     }
 }
@@ -421,6 +478,18 @@ pub fn install_pack(
     manual: Option<&Path>,
     optional: bool,
 ) -> Result<()> {
+    install_pack_with_options(root, id, archive, source, manual, optional, false)
+}
+
+pub fn install_pack_with_options(
+    root: &Path,
+    id: &str,
+    archive: &Path,
+    source: Option<&Path>,
+    manual: Option<&Path>,
+    optional: bool,
+    offline: bool,
+) -> Result<()> {
     if let Some(dir) = source {
         separate_source(root, dir)?;
     }
@@ -429,9 +498,12 @@ pub fn install_pack(
         archive.metadata()?.len() <= MAX_TOTAL,
         "oversized pack archive"
     );
+    let mut is_curseforge = false;
     install(root, id, |scratch| {
         let net = Network::new()?;
         let mut input = Input {
+            root,
+            offline,
             zip: ZipArchive::new(archive)?,
             entries: BTreeMap::new(),
             files: BTreeMap::new(),
@@ -447,7 +519,10 @@ pub fn install_pack(
             input.entries.contains_key("manifest.json"),
         ) {
             (true, false) => input.modrinth()?,
-            (false, true) => input.curse()?,
+            (false, true) => {
+                is_curseforge = true;
+                input.curse()?
+            }
             _ => bail!("expected one Modrinth or CurseForge manifest"),
         };
         recipe.pack_files = input.files.into_values().collect();
@@ -477,9 +552,17 @@ pub fn install_pack(
                 return metadata::resolve(root, &local, &recipe, scratch);
             }
         }
+        ensure!(
+            !offline,
+            "offline install needs a matching installed base or --source"
+        );
         let base = scratch.join("base");
         fs::create_dir(&base)?;
         recipe.download_base(root, &base, &net)?;
         metadata::resolve(root, &base, &recipe, scratch)
-    })
+    })?;
+    if is_curseforge {
+        curse_cache::reclaim(root);
+    }
+    Ok(())
 }

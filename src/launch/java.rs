@@ -54,18 +54,8 @@ fn installations(dir: &Path, candidates: &mut Vec<PathBuf>) {
     }
 }
 
-fn candidates() -> Vec<PathBuf> {
+fn candidates(mut homes: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let mut homes = Vec::new();
-    if let Some(home) = env::var_os("JAVA_HOME") {
-        homes.push(PathBuf::from(home));
-    }
-    for (name, value) in env::vars_os() {
-        let key = name.to_string_lossy().to_ascii_uppercase();
-        if key.starts_with("JAVA") && key.ends_with("_HOME") && key != "JAVA_HOME" {
-            homes.push(value.into());
-        }
-    }
     for bin in
         env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute())
     {
@@ -149,7 +139,10 @@ pub fn select(root: &Path, major: u32, explicit: Option<&Path>, acquire: bool) -
     let mut best: Option<Java> = None;
     let cached =
         crate::storage::paths::under(root, &format!("runtimes/java-{major}/bin/java.exe"))?;
-    for path in candidates().into_iter().chain([cached.clone()]) {
+    for path in candidates(crate::settings::load()?.java_homes)
+        .into_iter()
+        .chain([cached.clone()])
+    {
         if !path.is_file() || !seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
             continue;
         }
@@ -174,7 +167,9 @@ pub fn select(root: &Path, major: u32, explicit: Option<&Path>, acquire: bool) -
         }
         return probe(cached, major);
     }
-    bail!("cannot find Windows x64 Java {major}; set JAVA_HOME or pass --java <path-to-java.exe>")
+    bail!(
+        "cannot find Windows x64 Java {major}; configure java_homes or pass --java <path-to-java.exe>"
+    )
 }
 
 fn install_jre(runtimes: &Path, major: u32) -> Result<()> {
@@ -217,18 +212,18 @@ fn install_jre(runtimes: &Path, major: u32) -> Result<()> {
         .prefix("install-")
         .tempdir_in(runtimes)?;
     let zip_path = stage.path().join("runtime.zip");
-    let mut urls = vec![];
-    if let Some(name) = package.link.rsplit('/').next().filter(|s| {
-        s.starts_with("OpenJDK")
-            && s.ends_with(".zip")
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
-    }) {
-        urls.push(format!(
-            "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/{major}/jre/x64/windows/{name}"
-        ));
-    }
-    urls.push(package.link.clone());
+    let mirror_path = package
+        .link
+        .rsplit('/')
+        .next()
+        .filter(|s| {
+            s.starts_with("OpenJDK")
+                && s.ends_with(".zip")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+        })
+        .map(|name| format!("{major}/jre/x64/windows/{name}"));
+    let urls = net.java_urls(&package.link, mirror_path.as_deref());
     net.download_checked(&urls, &zip_path, Some(package.size), None, None, |file| {
         ensure!(
             crate::storage::store::fingerprint(file)?.sha256 == package.checksum,

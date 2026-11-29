@@ -11,11 +11,11 @@ use std::path::PathBuf;
     bin_name = "chulch",
     version,
     about = "Manage Minecraft instances from the terminal",
-    after_help = "Examples:\n  chulch list -l\n  chulch config <instance>\n  chulch launch <instance>\n\nRun 'chulch <command> --help' for options.",
+    after_help = "Examples:\n  chulch list -l\n  chulch config\n  chulch instance config <id>\n  chulch launch <instance>\n\nRun 'chulch <command> --help' for options.",
     arg_required_else_help = true
 )]
 struct Cli {
-    /// Data workspace for this command (also CHULCH_WORKSPACE).
+    /// Data workspace for this command.
     #[arg(long, visible_alias = "root", global = true)]
     workspace: Option<PathBuf>,
     #[command(subcommand)]
@@ -28,8 +28,8 @@ struct LaunchOptions {
     #[arg(long)]
     java: Option<PathBuf>,
     /// Choose the offline identity or the signed-in Microsoft account.
-    #[arg(long, value_enum, default_value = "offline")]
-    account: AccountMode,
+    #[arg(long, value_enum)]
+    account: Option<chulch::settings::AccountMode>,
     /// Offline player name (default: Player).
     #[arg(long)]
     player: Option<String>,
@@ -40,17 +40,11 @@ struct LaunchOptions {
     extra: ExtraArgs,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum AccountMode {
-    Offline,
-    Microsoft,
-}
-
 #[derive(Subcommand)]
 enum AccountAction {
     /// Sign in on Microsoft's website and save the verified Java account.
     Login {
-        /// Public application (client) ID; also reads CHULCH_MICROSOFT_CLIENT_ID.
+        /// Public application (client) ID; defaults to account.client_id.
         #[arg(long)]
         client_id: Option<String>,
     },
@@ -72,7 +66,7 @@ struct ExtraArgs {
 
 #[derive(Args)]
 struct ListOptions {
-    /// Show a table with Minecraft, loader, Java and world details.
+    /// Show Minecraft and loader versions, Java, mod and world counts, and per-instance sizes.
     #[arg(short = 'l', long, visible_alias = "details")]
     long: bool,
 }
@@ -84,7 +78,18 @@ enum ArgumentAction {
 }
 
 #[derive(Subcommand)]
+enum CacheAction {
+    /// Remember CurseForge files from previously installed packs.
+    Index,
+}
+
+#[derive(Subcommand)]
 enum Command {
+    /// Manage cached CurseForge files for offline installation.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
     /// Manage the Microsoft account used for authenticated launches.
     Account {
         #[command(subcommand)]
@@ -111,8 +116,8 @@ enum Command {
     /// List installed instances.
     #[command(visible_alias = "ls")]
     List(ListOptions),
-    /// Edit an instance's default JVM and Minecraft arguments in a text editor.
-    Config { id: Option<String> },
+    /// Edit launcher-wide defaults, mirrors and account preferences.
+    Config,
     /// Reset saved launch arguments.
     Args {
         #[command(subcommand)]
@@ -171,6 +176,9 @@ enum Command {
         /// Include optional client files.
         #[arg(long)]
         optional: bool,
+        /// Require locally available files and base game; disable downloads.
+        #[arg(long)]
+        offline: bool,
     },
     /// Unregister an instance and retain its data under removed/.
     Uninstall {
@@ -179,7 +187,7 @@ enum Command {
         #[arg(long)]
         delete_data: bool,
     },
-    /// Legacy instance commands.
+    /// Manage individual instances and their launch configuration.
     Instance {
         #[command(subcommand)]
         action: Instance,
@@ -189,7 +197,11 @@ enum Command {
 #[derive(Subcommand)]
 enum Workspace {
     Show,
-    Use { path: PathBuf },
+    /// Migrate installed asset indexes and shared mod selections to content hashes.
+    Migrate,
+    Use {
+        path: PathBuf,
+    },
 }
 #[derive(Subcommand)]
 enum Resources {
@@ -202,6 +214,21 @@ enum Resources {
 }
 #[derive(Subcommand)]
 enum Instance {
+    /// Share unchanged mod JARs in an existing instance.
+    ShareMods {
+        id: Option<String>,
+        /// Report eligible files and bytes without changing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore shared mods as private JARs for this instance.
+    PrivateMods {
+        id: Option<String>,
+    },
+    /// Edit launch options and Java for an instance (defaults to the selected instance).
+    Config {
+        id: Option<String>,
+    },
     List(ListOptions),
     Import {
         id: String,

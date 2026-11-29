@@ -1,25 +1,21 @@
 use super::{
-    AccountAction, AccountMode, ArgumentAction, Cli, Command, Instance, LaunchOptions, ListOptions,
+    AccountAction, ArgumentAction, CacheAction, Cli, Command, Instance, LaunchOptions, ListOptions,
     Resources, Workspace, completion, import_console,
 };
 use anyhow::{Context, Result};
-use chulch::workspace;
+use chulch::{settings::AccountMode, workspace};
 use clap::Parser;
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 fn launch(root: &Path, id: &str, world: Option<&str>, options: LaunchOptions) -> Result<i32> {
     let player;
     let session;
-    let identity = match options.account {
+    let account = chulch::settings::load()?.account;
+    let identity = match options.account.unwrap_or(account.active) {
         AccountMode::Offline => {
             player = chulch::Player {
-                name: options.player.unwrap_or_else(|| "Player".into()),
-                uuid: options
-                    .uuid
-                    .unwrap_or_else(|| "00000000-0000-4000-8000-000000000001".into()),
+                name: options.player.unwrap_or(account.offline_name),
+                uuid: options.uuid.unwrap_or(account.offline_uuid),
             };
             chulch::LaunchIdentity::Offline(&player)
         }
@@ -42,6 +38,15 @@ fn launch(root: &Path, id: &str, world: Option<&str>, options: LaunchOptions) ->
     Ok(status.code().unwrap_or(1))
 }
 
+fn display_bytes(bytes: u64) -> String {
+    for (unit, step) in [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
+        if bytes >= step {
+            return format!("{:.2} {unit}", bytes as f64 / step as f64);
+        }
+    }
+    format!("{bytes} B")
+}
+
 fn list(root: &Path, options: ListOptions) -> Result<()> {
     if !options.long {
         for id in chulch::list(root)? {
@@ -54,28 +59,34 @@ fn list(root: &Path, options: ListOptions) -> Result<()> {
             "INSTANCE",
             "MINECRAFT",
             "LOADER",
-            "LOADER VERSION",
             "JAVA",
+            "MODS",
             "WORLDS",
+            "LAYER SIZE",
+            "CONTENT SIZE",
         ]
         .map(String::from),
     ];
-    for info in chulch::list_info(root)? {
+    for usage in chulch::maintenance::list_sizes(root)? {
+        let info = usage.info;
         let version = if info.loader == chulch::Loader::Vanilla {
-            "-".into()
+            &info.minecraft
         } else {
-            info.loader_version
+            &info.loader_version
         };
+        let loader = format!("{}-{version}", info.loader.name());
         rows.push([
             info.id,
             info.minecraft,
-            info.loader.name().into(),
-            version,
+            loader,
             info.java_major.to_string(),
+            usage.mod_count.to_string(),
             info.worlds.len().to_string(),
+            display_bytes(usage.layer_bytes),
+            display_bytes(usage.content_bytes),
         ]);
     }
-    let widths: [usize; 6] =
+    let widths: [usize; 8] =
         std::array::from_fn(|i| rows.iter().map(|row| row[i].len()).max().unwrap_or(0));
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
@@ -95,7 +106,11 @@ pub(crate) fn run() -> Result<i32> {
         Command::Account { action } => {
             match action {
                 AccountAction::Login { client_id } => {
-                    let id = client_id.clone().or_else(|| env::var("CHULCH_MICROSOFT_CLIENT_ID").or_else(|_| env::var("MCDOCKER_MICROSOFT_CLIENT_ID")).ok()).context("Supply --client-id or set CHULCH_MICROSOFT_CLIENT_ID to your registered public application ID")?;
+                    let configured = chulch::settings::load()?.account.client_id;
+                    let id = client_id
+                        .clone()
+                        .or(configured)
+                        .context("Set account.client_id or pass --client-id to sign in")?;
                     println!("Signed in as {}", chulch::account::login(&id)?);
                 }
                 AccountAction::Status => match chulch::account::status()? {
@@ -107,6 +122,10 @@ pub(crate) fn run() -> Result<i32> {
                     println!("Local Microsoft sign-in data removed.");
                 }
             }
+            return Ok(0);
+        }
+        Command::Config => {
+            println!("Saved {}", chulch::settings::edit()?.display());
             return Ok(0);
         }
         Command::Completions { shell } => return completion::script(*shell).map(|()| 0),
@@ -123,7 +142,16 @@ pub(crate) fn run() -> Result<i32> {
     let root = workspace::resolve(cli.workspace)?;
     let current = |id: Option<String>| id.map(Ok).unwrap_or_else(|| workspace::selected(&root));
     match cli.command {
-        Command::Completions { .. } | Command::Complete | Command::Account { .. } => unreachable!(),
+        Command::Cache { action } => match action {
+            CacheAction::Index => println!(
+                "Indexed {} new CurseForge files.",
+                chulch::curse_cache::index_installed(&root)?
+            ),
+        },
+        Command::Completions { .. }
+        | Command::Complete
+        | Command::Account { .. }
+        | Command::Config => unreachable!(),
         Command::Import { minecraft } => import_console::run(&root, &minecraft)?,
         Command::Resources { action } => match action.unwrap_or(Resources::Show) {
             Resources::Use { path } => {
@@ -138,6 +166,14 @@ pub(crate) fn run() -> Result<i32> {
                 println!("Disconnected the shared resource directory.");
             }
         },
+        Command::Workspace {
+            action: Some(Workspace::Migrate),
+        } => {
+            println!(
+                "Migrated or verified {} instances.",
+                chulch::migrate_workspace(&root)?
+            );
+        }
         Command::Workspace { .. } => println!("{}", root.display()),
         Command::Verify { json } => {
             let report = chulch::maintenance::verify(&root)?;
@@ -169,6 +205,11 @@ pub(crate) fn run() -> Result<i32> {
                 let size =
                     |bytes: u64| format!("{:.2} MiB ({bytes} bytes)", bytes as f64 / 1_048_576.0);
                 println!("Object store: {}", size(usage.store_bytes));
+                println!("Manual CurseForge files: {}", size(usage.manual_bytes));
+                println!("Other pack files: {}", size(usage.pack_bytes));
+                println!("Uninstall backups: {}", size(usage.backup_bytes));
+                println!("Other workspace files: {}", size(usage.other_bytes));
+                println!("Workspace total: {}", size(usage.workspace_bytes));
                 println!(
                     "Objects referenced by installed instances: {}",
                     size(usage.referenced_bytes)
@@ -194,7 +235,22 @@ pub(crate) fn run() -> Result<i32> {
         | Command::Instance {
             action: Instance::List(options),
         } => list(&root, options)?,
-        Command::Config { id } => {
+        Command::Instance {
+            action: Instance::ShareMods { id, dry_run },
+        } => {
+            let (count, bytes) = chulch::share_mods(&root, &current(id)?, dry_run)?;
+            let label = if dry_run { "Eligible" } else { "Shared" };
+            println!("{label}: {count} mod JARs, {bytes} bytes");
+        }
+        Command::Instance {
+            action: Instance::PrivateMods { id },
+        } => {
+            chulch::private_mods(&root, &current(id)?)?;
+            println!("Restored private mod JARs.");
+        }
+        Command::Instance {
+            action: Instance::Config { id },
+        } => {
             let path = chulch::config::edit(&root, &current(id)?)?;
             println!("Saved {}", path.display());
         }
@@ -224,8 +280,7 @@ pub(crate) fn run() -> Result<i32> {
             }
         }
         Command::Java { id, install } => {
-            let major = chulch::info(&root, &current(id)?)?.java_major;
-            let j = chulch::java::select(&root, major, None, install)?;
+            let j = chulch::instance_java(&root, &current(id)?, install)?;
             println!("{}  {}", j.version, j.executable.display());
         }
         Command::Launch { id, world, options } => {
@@ -266,6 +321,7 @@ pub(crate) fn run() -> Result<i32> {
             source,
             manual,
             optional,
+            offline,
         } => {
             let id = id.unwrap_or_else(|| {
                 pack.file_stem()
@@ -274,11 +330,7 @@ pub(crate) fn run() -> Result<i32> {
                     .to_ascii_lowercase()
                     .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "-")
             });
-            let source = source.or_else(|| {
-                env::var_os("CHULCH_SOURCE")
-                    .or_else(|| env::var_os("MCDOCKER_SOURCE"))
-                    .map(PathBuf::from)
-            });
+            let source = source.or(chulch::settings::load()?.source);
             if pack
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -287,18 +339,19 @@ pub(crate) fn run() -> Result<i32> {
                     &root,
                     &id,
                     &pack,
-                    source
-                        .as_deref()
-                        .context("a local recipe requires --source or CHULCH_SOURCE")?,
+                    source.as_deref().context(
+                        "a local recipe requires --source or the launcher source setting",
+                    )?,
                 )?;
             } else {
-                chulch::install_pack(
+                chulch::install_pack_with_options(
                     &root,
                     &id,
                     &pack,
                     source.as_deref(),
                     manual.as_deref(),
                     optional,
+                    offline,
                 )?;
             }
             println!("Installed {id}");

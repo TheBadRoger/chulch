@@ -9,7 +9,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Blob {
     pub sha256: String,
     pub size: u64,
@@ -23,12 +23,151 @@ pub(crate) fn id(bytes: &[u8]) -> String {
     hex(digest::digest(&SHA256, bytes).as_ref())
 }
 
-pub(crate) fn path(root: &Path, blob: &Blob) -> Result<PathBuf> {
+fn raw_path(root: &Path, blob: &Blob) -> Result<PathBuf> {
     hash_id(&blob.sha256, 64)?;
     under(
         root,
         &format!("store/blobs/sha256/{}/{}", &blob.sha256[..2], blob.sha256),
     )
+}
+
+pub(crate) fn asset_map(root: &Path, blob: &Blob) -> Result<PathBuf> {
+    hash_id(&blob.sha256, 64)?;
+    under(
+        root,
+        &format!("store/asset-map/{}/{}", &blob.sha256[..2], blob.sha256),
+    )
+}
+
+pub(crate) fn asset_object(root: &Path, sha1: &str) -> Result<PathBuf> {
+    hash_id(sha1, 40)?;
+    under(root, &format!("store/assets/objects/{}/{sha1}", &sha1[..2]))
+}
+
+pub(crate) fn path(root: &Path, blob: &Blob) -> Result<PathBuf> {
+    let raw = raw_path(root, blob)?;
+    if raw.try_exists()? {
+        return Ok(raw);
+    }
+    let dir = raw.with_extension("mod");
+    crate::storage::paths::no_link(&dir)?;
+    if dir.try_exists()? {
+        let mut entries = fs::read_dir(&dir)?;
+        if let Some(entry) = entries.next().transpose()? {
+            ensure!(
+                entries.next().is_none(),
+                "ambiguous mod object {}",
+                blob.sha256
+            );
+            let name = entry.file_name();
+            let name = name.to_str().context("invalid mod object filename")?;
+            ensure!(
+                name.to_ascii_lowercase().ends_with(".jar"),
+                "invalid mod object filename"
+            );
+            return under(&dir, name);
+        }
+    }
+    let index = under(root, &format!("store/assets/indexes/{}.json", blob.sha256))?;
+    if index.try_exists()? {
+        return Ok(index);
+    }
+    let mapping = library_map(root, blob)?;
+    if mapping.try_exists()? {
+        let relative = fs::read_to_string(mapping)?;
+        return under(&under(root, "store/libraries")?, &relative);
+    }
+    match fs::read_to_string(asset_map(root, blob)?) {
+        Ok(id) => asset_object(root, &id),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(raw),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn library_map(root: &Path, blob: &Blob) -> Result<PathBuf> {
+    hash_id(&blob.sha256, 64)?;
+    under(
+        root,
+        &format!("store/library-map/{}/{}", &blob.sha256[..2], blob.sha256),
+    )
+}
+
+/// Establish a stable Maven path under the exclusive store lock. Never replace another
+/// generation's binding. The caller keeps a private library layout for conflicting plans.
+pub(crate) fn publish_library(root: &Path, relative: &str, blob: &Blob) -> Result<()> {
+    let source = path(root, blob)?;
+    let dest = under(&under(root, "store/libraries")?, relative)?;
+    // The launch planner has already verified every occupied Maven path under this lock.
+    if source == dest {
+        return Ok(());
+    }
+    ensure!(
+        fingerprint(&source)? == *blob,
+        "damaged library {}",
+        blob.sha256
+    );
+    if source == raw_path(root, blob)? {
+        let map = library_map(root, blob)?;
+        // Keep the first published spelling as the CAS lookup even when one artifact has aliases.
+        if !map.try_exists()? {
+            fs::create_dir_all(map.parent().unwrap())?;
+            let mut tmp = NamedTempFile::new_in(map.parent().unwrap())?;
+            tmp.write_all(relative.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&map)?;
+        } else {
+            let bound = under(&under(root, "store/libraries")?, &fs::read_to_string(&map)?)?;
+            publish_path(root, blob, &source, &bound)?;
+            return publish_path(root, blob, &bound, &dest);
+        }
+    }
+    publish_path(root, blob, &source, &dest)
+}
+
+// Keep already published loader paths usable if identical bytes serve two formats.
+// Only an unnamed CAS blob may move. Other roles need a verified compatibility copy.
+pub(crate) fn publish_path(root: &Path, blob: &Blob, source: &Path, dest: &Path) -> Result<()> {
+    if source == dest {
+        return Ok(());
+    }
+    if dest.try_exists()? {
+        ensure!(
+            fingerprint(dest)? == *blob,
+            "content conflict at {}",
+            dest.display()
+        );
+        return Ok(());
+    }
+    fs::create_dir_all(dest.parent().unwrap())?;
+    if source == raw_path(root, blob)? {
+        fs::rename(source, dest)?;
+    } else {
+        let mut tmp = NamedTempFile::new_in(dest.parent().unwrap())?;
+        ensure!(
+            stream(source, &mut tmp, None)? == *blob,
+            "damaged blob {}",
+            blob.sha256
+        );
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(dest)?;
+    }
+    Ok(())
+}
+
+/// Called under the exclusive store lock. A rename publishes the only copy under a
+/// loader-readable name. Every generation still refers to the same content digest.
+pub(crate) fn promote_jar(root: &Path, blob: &Blob, name: &str) -> Result<()> {
+    let raw = path(root, blob)?;
+    if raw
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+    {
+        return Ok(());
+    }
+    let dir = raw_path(root, blob)?.with_extension("mod");
+    let dest = under(&dir, name)?.with_extension("jar");
+    crate::storage::paths::no_link(&dest)?;
+    publish_path(root, blob, &raw, &dest)
 }
 
 pub(crate) fn stream(source: &Path, mut output: impl Write, sha1: Option<&str>) -> Result<Blob> {

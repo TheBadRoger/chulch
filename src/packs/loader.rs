@@ -64,18 +64,18 @@ pub(crate) fn install_client(
     fs::write(base.join("launcher_profiles.json"), br#"{"profiles":{}}"#)?;
     let java = crate::java::select(root, major, None, true)?;
     let base = std::path::absolute(base)?;
-    let status = Command::new(java.executable)
-        .current_dir(&base)
-        .args([
-            "-Djava.awt.headless=true",
-            "-jar",
-            "installer.jar",
-            "--installClient",
-            ".",
-        ])
-        .arg("--mirror")
-        .arg(net.maven_mirror())
-        .status()?;
+    let mut command = Command::new(java.executable);
+    command.current_dir(&base).args([
+        "-Djava.awt.headless=true",
+        "-jar",
+        "installer.jar",
+        "--installClient",
+        ".",
+    ]);
+    if let Some(mirror) = net.maven_mirror() {
+        command.arg("--mirror").arg(mirror);
+    }
+    let status = command.status()?;
     ensure!(
         status.success(),
         "{} client installer exited with {status}",

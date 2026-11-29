@@ -50,12 +50,11 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn resolve(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = explicit.or_else(|| {
-        env::var_os("CHULCH_WORKSPACE")
-            .or_else(|| env::var_os("MCDOCKER_WORKSPACE"))
-            .map(PathBuf::from)
-    }) {
+    if let Some(path) = explicit {
         return Ok(std::path::absolute(path)?);
+    }
+    if let Some(path) = crate::settings::load()?.workspace {
+        return Ok(path);
     }
     let config = config_dir()?.join("settings.json");
     if config.try_exists()? {
@@ -79,17 +78,7 @@ pub fn set_default(path: &Path) -> Result<PathBuf> {
     let workspace = std::path::absolute(path)?;
     crate::storage::paths::no_link(&workspace)?;
     fs::create_dir_all(&workspace)?;
-    let config = config_dir()?.join("settings.json");
-    if config.try_exists()? {
-        let _: Settings = serde_json::from_reader(fs::File::open(&config)?)?;
-    }
-    write_json(
-        &config,
-        &Settings {
-            schema_version: Version::V1,
-            workspace: workspace.clone(),
-        },
-    )?;
+    crate::settings::set_workspace(&workspace)?;
     Ok(workspace)
 }
 

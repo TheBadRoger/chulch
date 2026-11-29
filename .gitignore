@@ -1,15 +1,42 @@
+# Local development notes, tool state and editor settings
+/.agent/
+/.agents/
+/.codex/
+/.idea/
+/.vscode/
+*.swp
+*.swo
+
+# Build output and local packaging
 /target/
 /dist/
-/.chulch/
-/.mcdocker/
+__pycache__/
+*.pyc
+*.pdb
+*.rs.bk
+*.class
+*.exe
+*.zip
+*.jar
 
 # Local configuration and credentials
 .env
 .env.*
 !.env.example
+/launcher.toml
+/launch-args.toml
+/settings.json
+/resources.json
+/launcher.lock
+/account.lock
+microsoft-account.bin
 
 # Downloaded packs and game output
+/.chulch/
+/.mcdocker/
+/.minecraft/
 *.mrpack
+/common/
 /packs/
 /instances/
 /store/
@@ -22,9 +49,10 @@
 /store.lock
 /instances.lock
 /selected.json
+*.log
+*.hprof
 
-# Windows and editor artifacts
+# OS metadata
 Thumbs.db
 Desktop.ini
-*.pdb
-*.rs.bk
+.DS_Store

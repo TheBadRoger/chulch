@@ -1,5 +1,6 @@
 pub(crate) mod install;
 pub(crate) mod model;
+pub(crate) mod shared_mods;
 
 use crate::{
     Loader,
@@ -34,6 +35,36 @@ pub(crate) fn generation(root: &Path, instance: &Path) -> Result<Generation> {
     let profile: Profile = serde_json::from_reader(File::open(under(instance, "profile.json")?)?)?;
     store::record(root, "generations", &profile.generation)
         .with_context(|| format!("read generations/{}.json", profile.generation))
+}
+
+pub fn migrate_workspace(root: &Path) -> Result<usize> {
+    if !root.try_exists()? {
+        return Ok(0);
+    }
+    let _store = lock(&under(root, "store.lock")?, true)?;
+    let ids = instance_ids(root)?;
+    for id in &ids {
+        let dir = instance(root, id)?;
+        let _running = lock(&under(&dir, "run.lock")?, false)?;
+        let mut g = generation(root, &dir)?;
+        ensure!(g.layers.len() == 3, "unsupported layer layout for {id}");
+        let game = store::record(root, "layers", &g.layers[0])?;
+        let hash = crate::storage::assets::prepare(root, &game, &g.asset_index)?;
+        let pack = store::record(root, "layers", &g.layers[2])?;
+        shared_mods::load(&dir, &pack, true)?;
+        if g.asset_index != hash {
+            g.asset_index = hash;
+            let key = store::publish_json(root, "generations", &g)?;
+            workspace::write_json(
+                &under(&dir, "profile.json")?,
+                &Profile {
+                    schema_version: model::Version::V1,
+                    generation: key,
+                },
+            )?;
+        }
+    }
+    Ok(ids.len())
 }
 
 pub fn list(root: &Path) -> Result<Vec<String>> {

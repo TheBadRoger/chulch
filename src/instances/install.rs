@@ -71,8 +71,17 @@ pub(crate) fn install_with_private(
     let current = prepare(scratch.path())?;
     fs::create_dir_all(stage.path().join("game/mods"))?;
     let pack: Layer = store::record(root, "layers", &current.layers[2])?;
+    let mut selected = super::shared_mods::Selection::new();
     for entry in pack.entries {
-        materialize(root, stage.path(), &entry)?;
+        if let Some(name) = super::shared_mods::eligible(root, &current, &entry)? {
+            store::promote_jar(root, &entry.blob, &name)?;
+            selected.insert(entry.blob.sha256, name);
+        } else {
+            materialize(root, stage.path(), &entry)?;
+        }
+    }
+    if !selected.is_empty() {
+        super::shared_mods::save(stage.path(), &selected)?;
     }
     private(&stage.path().join("game"))?;
     let generation = store::publish_json(root, "generations", &current)?;

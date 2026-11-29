@@ -3,8 +3,11 @@ use crate::{
     instances::model::Generation,
     instances::model::Version,
     packs::loader::{Arguments, coordinate_path as maven_path},
-    storage::paths::{component, hash_id, under},
     storage::store::{self, Blob},
+    storage::{
+        assets,
+        paths::{component, hash_id, under},
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -38,6 +41,8 @@ pub(crate) struct Recipe {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PackFile {
+    #[serde(skip)]
+    pub prepared: Option<Blob>,
     pub source: String,
     pub target: String,
     pub role: PackRole,
@@ -75,13 +80,13 @@ pub(crate) struct Entry {
     pub target: String,
     pub role: Role,
     pub blob: Blob,
-    source: String,
+    pub(crate) source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sha1: Option<String>,
+    pub(crate) sha1: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sha512: Option<String>,
     #[serde(default, rename = "sourceUrls", skip_serializing_if = "Vec::is_empty")]
-    source_urls: Vec<String>,
+    pub(crate) source_urls: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -286,15 +291,32 @@ struct Importer<'a> {
 }
 
 impl Importer<'_> {
-    fn file(
+    fn asset(
         &mut self,
-        source: &str,
+        source: String,
         target: String,
-        role: Role,
-        sha1: Option<&str>,
-        size: Option<u64>,
+        sha1: &str,
+        size: u64,
         url: Option<&str>,
+        cached: Option<Blob>,
     ) -> Result<Entry> {
+        if let Some(blob) = cached {
+            under(self.source, &source)?;
+            self.reserve_target(&target)?;
+            Ok(Entry {
+                target,
+                role: Role::Asset,
+                blob,
+                source,
+                sha1: Some(sha1.into()),
+                sha512: None,
+                source_urls: vec![],
+            })
+        } else {
+            self.file(&source, target, Role::Asset, Some(sha1), Some(size), url)
+        }
+    }
+    fn reserve_target(&mut self, target: &str) -> Result<()> {
         let mut prefix = String::new();
         let mut parts = target.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -317,6 +339,19 @@ impl Importer<'_> {
             "file/directory collision: {target}"
         );
         self.files.insert(prefix);
+        Ok(())
+    }
+
+    fn file(
+        &mut self,
+        source: &str,
+        target: String,
+        role: Role,
+        sha1: Option<&str>,
+        size: Option<u64>,
+        url: Option<&str>,
+    ) -> Result<Entry> {
+        self.reserve_target(&target)?;
         let mut path = under(self.source, source)?;
         if let Some(recovery) = self.recovery {
             if recovery.version_dir != self.source
@@ -470,15 +505,18 @@ fn resolve_profiles(
     let index = mc.asset_index;
     component(&index.id)?;
     let rel = format!("indexes/{}.json", index.id);
-    let entry = importer.file(
-        &format!("{}/{rel}", recipe.assets),
+    let mut entry = importer.asset(
+        format!("{}/{rel}", recipe.assets),
         format!("assets/{rel}"),
-        Role::Asset,
-        Some(&index.sha1),
-        Some(index.size),
+        &index.sha1,
+        index.size,
         index.url.as_deref(),
+        assets::cached_index(root, &index.sha1, index.size)?,
     )?;
-    let assets: AssetIndex = read_json(&store::path(root, &entry.blob)?)?;
+    let index_hash = entry.blob.sha256.clone();
+    entry.target = format!("assets/indexes/{index_hash}.json");
+    let index_path = assets::publish_index(root, &entry.blob, Some(&index.sha1))?;
+    let assets: AssetIndex = read_json(&index_path)?;
     game.entries.push(entry);
     let mut seen = BTreeMap::new();
     for a in assets.objects.into_values() {
@@ -488,18 +526,20 @@ fn resolve_profiles(
             continue;
         }
         let rel = format!("objects/{}/{}", &a.hash[..2], a.hash);
-        game.entries.push(importer.file(
-            &format!("{}/{rel}", recipe.assets),
-            format!("assets/{rel}"),
-            Role::Asset,
-            Some(&a.hash),
-            Some(a.size),
-            Some(&format!(
-                "https://resources.download.minecraft.net/{}/{}",
-                &a.hash[..2],
-                a.hash
-            )),
-        )?);
+        let source = format!("{}/{rel}", recipe.assets);
+        let target = format!("assets/{rel}");
+        let url = format!(
+            "https://resources.download.minecraft.net/{}/{}",
+            &a.hash[..2],
+            a.hash
+        );
+        let cached = assets::cached_object(root, &a.hash, a.size)?;
+        let publish = cached.is_none();
+        let entry = importer.asset(source, target, &a.hash, a.size, Some(&url), cached)?;
+        if publish {
+            assets::publish_object(root, &entry.blob, &store::path(root, &entry.blob)?, &a.hash)?;
+        }
+        game.entries.push(entry);
     }
     let game_id = store::publish_json(root, "layers", &game)?;
     let mut loader = Layer::new(
@@ -596,7 +636,7 @@ fn resolve_profiles(
         argument_profile: "modern-v1".into(),
         arguments,
         layers: vec![game_id, loader_id, pack_id],
-        asset_index: index.id,
+        asset_index: index_hash,
         java_major: mc.java_version.major_version,
         quick_play: Some(mc.arguments.as_ref().map_or(mc.id == "1.20.1", |args| {
             args.game.iter().any(quick_play_argument)
@@ -641,14 +681,21 @@ pub(crate) fn pack_layer(
             }
             PackRole::Override => Role::Template,
         };
-        let mut entry = importer.file(
-            &p.source,
-            format!("game/{}", p.target),
-            role,
-            p.sha1.as_deref(),
-            p.size,
-            None,
-        )?;
+        let target = format!("game/{}", p.target);
+        let mut entry = if let Some(blob) = &p.prepared {
+            importer.reserve_target(&target)?;
+            Entry {
+                target,
+                role,
+                blob: blob.clone(),
+                source: p.source.clone(),
+                sha1: p.sha1.clone(),
+                sha512: None,
+                source_urls: vec![],
+            }
+        } else {
+            importer.file(&p.source, target, role, p.sha1.as_deref(), p.size, None)?
+        };
         if let Some(origin) = &p.origin {
             entry.source = origin.clone();
         }
@@ -838,13 +885,18 @@ impl Recipe {
         }
         let index = mc.asset_index;
         component(&index.id)?;
-        let dest = under(base, &format!("assets/indexes/{}.json", index.id))?;
-        net.game_file(
-            index.url.as_deref().context("missing asset index URL")?,
-            &dest,
-            Some(index.size),
-            Some(&index.sha1),
-        )?;
+        let dest = if let Some(blob) = assets::cached_index(root, &index.sha1, index.size)? {
+            assets::index_path(root, &blob.sha256)?
+        } else {
+            let dest = under(base, &format!("assets/indexes/{}.json", index.id))?;
+            net.game_file(
+                index.url.as_deref().context("missing asset index URL")?,
+                &dest,
+                Some(index.size),
+                Some(&index.sha1),
+            )?;
+            dest
+        };
         let assets: AssetIndex = read_json(&dest)?;
         let mut objects = BTreeMap::new();
         for a in assets.objects.into_values() {
@@ -853,9 +905,18 @@ impl Recipe {
                 ensure!(prev == a.size, "conflicting asset size");
             }
         }
-        let objects: Vec<_> = objects.into_iter().collect();
-        eprintln!("Downloading {} Minecraft asset objects", objects.len());
-        crate::packs::network::parallel(&objects, |(hash, size)| {
+        // The resolver checks both digests before binding an existing object to the new layer.
+        let mut missing = Vec::new();
+        for (hash, size) in objects {
+            if !store::asset_object(root, &hash)?.try_exists()? {
+                missing.push((hash, size));
+            }
+        }
+        eprintln!(
+            "Downloading {} missing Minecraft asset objects",
+            missing.len()
+        );
+        crate::packs::network::parallel(&missing, |(hash, size)| {
             let rel = format!("{}/{hash}", &hash[..2]);
             net.game_file(
                 &format!("https://resources.download.minecraft.net/{rel}"),

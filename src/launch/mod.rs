@@ -26,6 +26,10 @@ pub enum LaunchIdentity<'a> {
     Microsoft(&'a crate::account::Session),
 }
 
+pub(crate) fn valid_player_name(name: &str) -> bool {
+    (1..=16).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
 pub(crate) fn valid_uuid(uuid: &str) -> bool {
     uuid.len() == 36
         && uuid.bytes().enumerate().all(|(i, c)| {
@@ -76,6 +80,17 @@ pub fn set_saved_args(
     crate::config::replace_groups(&dir, jvm, game)
 }
 
+pub fn instance_java(root: &Path, id: &str, install: bool) -> Result<java::Java> {
+    let dir = instance(root, id)?;
+    let major = generation(root, &dir)?.java_major;
+    java::select(
+        root,
+        major,
+        read_settings(&dir)?.jvm.java.as_deref(),
+        install,
+    )
+}
+
 pub fn launch_with_args(
     root: &Path,
     id: &str,
@@ -107,11 +122,7 @@ pub fn launch_with_identity(
         LaunchIdentity::Microsoft(s) => &s.player,
     };
     ensure!(
-        (1..=16).contains(&player.name.len())
-            && player
-                .name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+        valid_player_name(&player.name),
         "invalid Minecraft player name"
     );
     ensure!(
@@ -122,7 +133,8 @@ pub fn launch_with_identity(
     let instance = instance(&root, id)?;
     let global = lock(&under(&root, "instances.lock")?, true)?;
     let _running = lock(&under(&instance, "run.lock")?, false)?;
-    let defaults = read_settings(&instance)?;
+    let mut defaults = read_settings(&instance)?;
+    defaults.inherit(crate::settings::load()?.launch_defaults())?;
     drop(global);
     let gen_info = generation(&root, &instance)?;
     let supported = match gen_info.argument_profile.as_str() {
@@ -151,7 +163,12 @@ pub fn launch_with_identity(
         );
     }
     under(&game, "mods")?;
-    let java = crate::java::select(&root, gen_info.java_major, java, true)?;
+    let java = crate::java::select(
+        &root,
+        gen_info.java_major,
+        java.or(defaults.jvm.java.as_deref()),
+        true,
+    )?;
     eprintln!("Java {} ({})", java.version, java.executable.display());
     let view = tempfile::Builder::new()
         .prefix("run-")
@@ -159,13 +176,32 @@ pub fn launch_with_identity(
     let natives = view.path().join("natives");
     fs::create_dir(&natives)?;
     let mut classpath = vec![];
+    let client_name = format!("{}.jar", gen_info.minecraft);
+    let client_target = format!("client/{client_name}");
     let mut inherited = BTreeSet::new();
+    let store_lock = lock(&under(&root, "store.lock")?, true)?;
+    let game_layer: Layer = store::record(&root, "layers", &gen_info.layers[0])?;
+    let index_hash = crate::storage::assets::prepare(&root, &game_layer, &gen_info.asset_index)?;
+    let mut discovery = LaunchArguments::default();
+    let mut _bridge = None;
+    let mut runtime_entries = Vec::new();
     // An inherited Maven library is replaced by group, artifact and classifier.
     for idx in [1, 0, 2] {
         let layer: Layer = store::record(&root, "layers", &gen_info.layers[idx])?;
+        if idx == 2 {
+            _bridge = crate::instances::shared_mods::discovery(
+                &root,
+                &instance,
+                view.path(),
+                &gen_info,
+                &layer,
+                &mut discovery,
+            )?;
+        }
         for entry in layer.entries {
             match entry.role {
-                Role::Asset | Role::Library | Role::Classpath => {
+                Role::Asset => ensure!(idx == 0, "unexpected asset outside game layer"),
+                Role::Library | Role::Classpath => {
                     if gen_info.argument_profile == "modern-v1"
                         && entry.role == Role::Classpath
                         && let Some(key) = dependency_key(&entry.target)
@@ -178,22 +214,68 @@ pub fn launch_with_identity(
                             continue;
                         }
                     }
-                    let path = materialize(&root, view.path(), &entry)?;
-                    if entry.role == Role::Classpath {
-                        classpath.push(path);
-                    }
+                    runtime_entries.push((idx, entry));
                 }
                 Role::Mod | Role::Template => {
-                    // Installed privately once. Mods and settings can have changed since then.
                     under(&instance, &entry.target)?;
                 }
             }
         }
     }
+    let shared_libraries = under(&root, "store/libraries")?;
+    let mut share_layout = true;
+    let mut targets = BTreeSet::new();
+    for (_, entry) in &runtime_entries {
+        if let Some(relative) = entry.target.strip_prefix("libraries/") {
+            ensure!(
+                targets.insert(relative.to_uppercase()),
+                "duplicate runtime library: {relative}"
+            );
+            let dest = under(&shared_libraries, relative)?;
+            if dest.try_exists()? && store::fingerprint(&dest)? != entry.blob {
+                share_layout = false;
+            }
+        }
+    }
+    let libraries = if share_layout {
+        shared_libraries
+    } else {
+        view.path().join("libraries")
+    };
+    #[cfg(windows)]
+    let mut library_handles = Vec::new();
+    for (idx, entry) in runtime_entries {
+        let path = if idx == 0 && entry.role == Role::Classpath && entry.target == client_target {
+            store::copy_checked(&root, &entry.blob, std::io::sink())?;
+            store::promote_jar(&root, &entry.blob, &client_name)?;
+            let shared = store::path(&root, &entry.blob)?;
+            // Some loaders match the client by filename in their ignore list.
+            if shared.file_name() == Some(client_name.as_ref()) {
+                shared
+            } else {
+                materialize(&root, view.path(), &entry)?
+            }
+        } else if share_layout && let Some(relative) = entry.target.strip_prefix("libraries/") {
+            store::publish_library(&root, relative, &entry.blob)?;
+            let shared = under(&libraries, relative)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // The runtime may read these Maven paths, but cannot overwrite another instance's library.
+                library_handles.push(fs::File::options().read(true).share_mode(1).open(&shared)?);
+            }
+            shared
+        } else {
+            materialize(&root, view.path(), &entry)?
+        };
+        if entry.role == Role::Classpath {
+            classpath.push(path);
+        }
+    }
+    drop(store_lock);
     let mut command = Command::new(java.executable);
     command.current_dir(&game);
-    let libraries = view.path().join("libraries");
-    let assets = view.path().join("assets");
+    let assets = under(&root, "store/assets")?;
     let classpath = env::join_paths(classpath)?;
     let expand = |mut input: &str| -> Result<String> {
         let mut output = String::new();
@@ -210,7 +292,7 @@ pub fn launch_with_identity(
                 "game_directory" => game.to_str(),
                 "assets_root" => assets.to_str(),
                 "natives_directory" => natives.to_str(),
-                "assets_index_name" => Some(gen_info.asset_index.as_str()),
+                "assets_index_name" => Some(index_hash.as_str()),
                 "auth_player_name" => Some(player.name.as_str()),
                 "auth_uuid" => Some(player.uuid.as_str()),
                 "auth_access_token" => Some("0"),
@@ -243,14 +325,20 @@ pub fn launch_with_identity(
             .extend(["--quickPlaySingleplayer".into(), name.into()]);
     }
     let mut args = defaults.resolve(base, extra);
+    args.jvm.extend(discovery.jvm);
+    args.game.extend(discovery.game);
     if let LaunchIdentity::Microsoft(session) = identity {
         session.set_game_identity(&mut args.game);
     }
-    command
-        .args(args.jvm)
-        .arg(&gen_info.main_class)
-        .args(args.game);
-    crate::resources::with_packs(&instance, view.path(), || {
+    command.args(args.jvm);
+    let direct_packs = matches!(gen_info.minecraft.as_str(), "1.20.1" | "1.21.1");
+    crate::resources::with_packs(&instance, view.path(), direct_packs, |discovery| {
+        if let Some((agent, list)) = discovery {
+            command
+                .arg(format!("-javaagent:{}", agent.display()))
+                .arg(format!("-Dchulch.resourcePackList={}", list.display()));
+        }
+        command.arg(&gen_info.main_class).args(args.game);
         command.status().context("start Minecraft client")
     })
 }

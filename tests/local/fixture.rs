@@ -80,9 +80,18 @@ impl Fixture {
 
     pub(super) fn blobs(&self) -> Result<Vec<PathBuf>> {
         let mut blobs = vec![];
-        for prefix in fs::read_dir(self.root.join("store/blobs/sha256"))? {
-            for file in fs::read_dir(prefix?.path())? {
-                blobs.push(file?.path());
+        let mut dirs = vec![
+            self.root.join("store/blobs/sha256"),
+            self.root.join("store/assets"),
+        ];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                } else {
+                    blobs.push(entry.path());
+                }
             }
         }
         Ok(blobs)

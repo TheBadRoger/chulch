@@ -27,12 +27,9 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
             .args(args)
             .current_dir(f._dir.path())
             .env("APPDATA", &appdata)
-            .env("VISUAL", editor)
-            .env_remove("CHULCH_WORKSPACE")
-            .env_remove("MCDOCKER_WORKSPACE")
-            .env_remove("CHULCH_SOURCE")
-            .env_remove("MCDOCKER_SOURCE")
-            .env_remove("CURSEFORGE_API_KEY")
+            .env("CHULCH_WORKSPACE", "ignored workspace")
+            .env("VISUAL", "ignored editor")
+            .env("CHULCH_SOURCE", "ignored source")
             .output()?;
         anyhow::ensure!(
             out.status.success(),
@@ -41,6 +38,39 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
         );
         Ok(String::from_utf8(out.stdout)?.trim().to_owned())
     };
+    let editor_setting = format!("editor = '{editor}'\n");
+    let initial = format!(
+        "{editor_setting}[game-default.game]\nextra = ['--label','two words']\n[game-default.jvm]\nmin_memory='16M'\n"
+    );
+    write(&appdata, "chulch/launcher.toml", initial.as_bytes())?;
+    let launcher = format!(
+        "{editor_setting}[game-default]\nheight = 720\n[mirrors]\ngame = ['official']\n[account]\nactive = 'microsoft'\n"
+    );
+    write(f._dir.path(), "next.json", launcher.as_bytes())?;
+    cli(&["config"])?;
+    let template: toml::Table =
+        toml::from_str(&fs::read_to_string(f._dir.path().join("opened.json"))?)?;
+    assert_eq!(template["jvm-default"]["min_memory"].as_str(), Some("16M"));
+    assert_eq!(
+        template["game-default"]["extra"].as_str(),
+        Some("--label 'two words'")
+    );
+    assert!(cli(&["config", "two"]).is_err());
+    write(
+        f._dir.path(),
+        "next.json",
+        b"[mirrors]\nmods = ['http://bad']",
+    )?;
+    assert!(cli(&["config"]).is_err());
+    assert_eq!(
+        fs::read(appdata.join("chulch/launcher.toml"))?,
+        launcher.as_bytes()
+    );
+    cli(&[
+        "workspace",
+        "use",
+        f._dir.path().join("other").to_str().unwrap(),
+    ])?;
     cli(&["workspace", "use", f.root.to_str().unwrap()])?;
     let mut meta: Value = serde_json::from_slice(&fs::read(f.source.join("vanilla.json"))?)?;
     meta["javaVersion"]["majorVersion"] = json!(21);
@@ -100,28 +130,37 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
         ["base", "one", "two"]
     );
     cli(&["use", "two"])?;
+    for name in ["extra.JAR", "unused.jar.disabled", "backup/nested.jar"] {
+        write(&f.root, &format!("instances/two/game/mods/{name}"), b"test")?;
+    }
     let table = cli(&["ls", "-l"])?;
-    assert!(table.lines().next().unwrap().contains("LOADER VERSION"));
-    assert!(
-        table
-            .lines()
-            .any(|row| row.split_whitespace().collect::<Vec<_>>()
-                == ["two", "1.20.1", "Fabric", "0.16.9", "21", "0"])
-    );
+    assert!(table.lines().next().unwrap().contains("MODS"));
+    assert!(table.lines().any(|row| {
+        row.split_whitespace().collect::<Vec<_>>().starts_with(&[
+            "two",
+            "1.20.1",
+            "Fabric-0.16.9",
+            "21",
+            "2",
+            "0",
+        ])
+    }));
+    assert!(table.lines().next().unwrap().contains("LAYER SIZE"));
+    assert!(table.lines().next().unwrap().contains("CONTENT SIZE"));
     let legacy = br#"{"jvm":["-Xmx2G"],"game":[]}"#;
     write(&f.root, "instances/two/launch-args.json", legacy)?;
     assert_eq!(chulch::saved_args(&f.root, "two")?.jvm, ["-Xmx2G"]);
     let saved = f.root.join("instances/two/launch-args.toml");
     let settings = b"[jvm]\nmax_memory = '3G'\n[game]\n# window size\nwidth = 1280\n";
     write(f._dir.path(), "next.json", settings)?;
-    cli(&["config"])?;
+    cli(&["instance", "config"])?;
     assert_eq!(fs::read(&saved)?, settings);
     let opened: toml::Table =
         toml::from_str(&fs::read_to_string(f._dir.path().join("opened.json"))?)?;
-    assert_eq!(opened["jvm"]["extra"][0].as_str(), Some("-Xmx2G"));
+    assert_eq!(opened["jvm"]["extra"].as_str(), Some("-Xmx2G"));
     write(f._dir.path(), "next.json", b"[game]\nwidth = -1")?;
     assert!(
-        cli(&["config", "two"])
+        cli(&["instance", "config", "two"])
             .unwrap_err()
             .to_string()
             .contains("Invalid launch configuration")
@@ -131,7 +170,7 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
     fs::write(&saved, b"jvm = ['-Xms64M']\ngame = ['--width','800']\n")?;
     assert_eq!(chulch::saved_args(&f.root, "two")?.game, ["--width", "800"]);
     write(f._dir.path(), "next.json", settings)?;
-    cli(&["config", "two"])?;
+    cli(&["instance", "config", "two"])?;
     for removed in ["set", "show"] {
         assert!(
             cli(&["args", removed])
@@ -145,6 +184,7 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
     assert!(cleared.jvm.is_empty() && cleared.game.is_empty());
     assert!(cli(&["account", "status"])?.contains("No Microsoft account"));
     for cmd in [
+        &["launch", "two"][..],
         &["launch", "two", "--account", "microsoft"][..],
         &["quick", "two", "World", "--account", "microsoft"],
     ] {
@@ -161,6 +201,10 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
             .to_string()
             .contains("offline accounts")
     );
+    let switched = fs::read_to_string(appdata.join("chulch/launcher.toml"))?
+        .replace("active = 'microsoft'", "active = 'offline'");
+    write(f._dir.path(), "next.json", switched.as_bytes())?;
+    cli(&["config"])?;
     assert!(
         cli(&["quick", "Missing"])
             .unwrap_err()
