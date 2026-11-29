@@ -297,9 +297,19 @@ pub(crate) fn owned_bridge(path: &Path) -> bool {
         && fs::symlink_metadata(path).is_ok_and(|m| {
             m.is_file()
                 && !crate::storage::paths::linked(&m)
-                && (m.len() == FORGE.len() as u64 || m.len() == NEOFORGE.len() as u64)
+                && (m.len() == FORGE.len() as u64
+                    || m.len() == NEOFORGE.len() as u64
+                    || matches!(m.len(), 3552 | 4255))
         })
-        && fs::read(path).is_ok_and(|b| b == FORGE || b == NEOFORGE)
+        && fs::read(path).is_ok_and(|b| {
+            b == FORGE
+                || b == NEOFORGE
+                || matches!(
+                    store::id(&b).as_str(),
+                    "ce62052a5304d26d911d87ea3fc97cc349d7c6da156ca2af49a2759d3d685229"
+                        | "d252a724cfab1d8501bb193827a1b5a727fa133b4fd252b34cf82aa73f6bdf2a"
+                )
+        })
 }
 
 const EARLY_RECEIPT: &str = "early-mods-run.json";
@@ -421,11 +431,15 @@ pub(crate) fn discovery(
     let dest = under(dir, &format!("game/mods/{BRIDGE}"))?;
     if dest.try_exists()? {
         ensure!(
-            fs::read(&dest)? == bytes,
+            owned_bridge(&dest),
             "discovery provider filename already in use: {}",
             dest.display()
         );
-    } else {
+        if fs::read(&dest)? != bytes {
+            fs::remove_file(&dest)?;
+        }
+    }
+    if !dest.try_exists()? {
         let mut temp = NamedTempFile::new_in(dest.parent().unwrap())?;
         temp.write_all(bytes)?;
         temp.persist_noclobber(&dest)?;

@@ -1,25 +1,25 @@
 # chulch
 
-[English](docs/README.en.md)
+[简体中文](docs/README.zh-CN.md)
 
-chulch 是一款面向 **Windows x64** 的第三方 Minecraft Java 版启动器和实例管理工具。它借鉴 Docker 的分层存储思路，让多个实例共享相同的游戏文件，节省磁盘空间，同时各自保留模组、配置和存档。
+chulch is a third-party launcher and instance manager for **Minecraft: Java Edition on 64-bit Windows (x64)**. Inspired by Docker's layered storage, it saves disk space by sharing identical game files across instances. Each instance keeps its own mods, settings, and worlds.
 
-## 快速启动
+## Quick start
 
-**1. 在线安装 chulch。** 打开 PowerShell，运行以下命令。显示版本号即表示安装成功。
+**1. Install chulch.** Open PowerShell and run these commands. The second command prints the installed version.
 
 ```powershell
 & ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/TheBadRoger/chulch/main/install.ps1')))
 chulch --version
 ```
 
-**2. 安装并启动整合包。** 将示例路径换成你下载的 Modrinth `.mrpack` 或 CurseForge 导出 ZIP。`survival` 是你给实例起的名字。
+**2. Install and launch a modpack.** Replace the example path with your Modrinth `.mrpack` or CurseForge export ZIP. Here, `survival` is the name you give the instance.
 
 ```powershell
 chulch install '.\my-pack.mrpack' --id survival
 chulch launch survival
 ```
 
-[安装与升级](docs/install.md) · [命令参考](docs/commands.md)
+[Installation and updates (Chinese)](docs/install.md) · [Command reference (Chinese)](docs/commands.md)
 
-chulch 由社区独立开发，是非官方 Minecraft 产品。
+chulch is an independent, unofficial Minecraft project.

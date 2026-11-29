@@ -168,4 +168,4 @@ Minecraft **1.20.1 和 1.21.1** 可直接从公共资源区读取 ZIP 材质包�
 chulch completions powershell | Out-String | Invoke-Expression
 ```
 
-[返回快速启动](../README.md#快速启动) · [安装与升级](install.md)
+[返回快速启动](README.zh-CN.md#快速启动) · [安装与升级](install.md)
