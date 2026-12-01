@@ -43,11 +43,7 @@ struct LaunchOptions {
 #[derive(Subcommand)]
 enum AccountAction {
     /// Sign in on Microsoft's website and save the verified Java account.
-    Login {
-        /// Public application (client) ID; defaults to account.client_id.
-        #[arg(long)]
-        client_id: Option<String>,
-    },
+    Login,
     /// Show the saved Minecraft profile.
     Status,
     /// Remove this account's local sign-in data.

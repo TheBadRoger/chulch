@@ -1,6 +1,20 @@
 #Requires -Version 5.1
+<#
+.PARAMETER MicrosoftClientId
+    Embed your distribution's approved public application ID at build time.
+    Release automation may supply CHULCH_MICROSOFT_CLIENT_ID instead.
+    Without either input, the launcher supports offline accounts only.
+.EXAMPLE
+    .\build.ps1 -Test -Package -MicrosoftClientId $approvedAppId
+    Build and test a Windows package for the publisher that owns this ID.
+#>
 [CmdletBinding()]
-param([switch]$Test, [switch]$Package)
+param(
+    [switch]$Test,
+    [switch]$Package,
+    [ValidatePattern('^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')]
+    [string]$MicrosoftClientId
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -54,7 +68,11 @@ function New-ReleasePackage($executable, $metadata, $rustDocs) {
 
 Push-Location -LiteralPath $PSScriptRoot
 $previousEncoding = [Console]::OutputEncoding
+$previousClientId = $env:CHULCH_MICROSOFT_CLIENT_ID
 try {
+    if ($PSBoundParameters.ContainsKey('MicrosoftClientId')) {
+        $env:CHULCH_MICROSOFT_CLIENT_ID = $MicrosoftClientId
+    }
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     $flags = @('--release', '--locked')
     if ($Package) {
@@ -82,6 +100,9 @@ try {
         New-ReleasePackage $executable $metadata (Join-Path $sysroot 'share/doc/rust')
     }
 } finally {
+    if ($PSBoundParameters.ContainsKey('MicrosoftClientId')) {
+        $env:CHULCH_MICROSOFT_CLIENT_ID = $previousClientId
+    }
     [Console]::OutputEncoding = $previousEncoding
     Pop-Location
 }

@@ -45,7 +45,6 @@ pub struct Account {
     pub active: AccountMode,
     pub offline_name: String,
     pub offline_uuid: String,
-    pub client_id: Option<String>,
 }
 
 impl Default for Account {
@@ -54,7 +53,6 @@ impl Default for Account {
             active: AccountMode::Offline,
             offline_name: "Player".into(),
             offline_uuid: "00000000-0000-4000-8000-000000000001".into(),
-            client_id: None,
         }
     }
 }
@@ -89,7 +87,11 @@ impl Launcher {
 
 // Keep old files readable and offer the new layout the next time the user edits them.
 fn migrate(table: &mut toml::Table) -> Result<bool> {
-    let mut changed = false;
+    let mut changed = table
+        .get_mut("account")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|account| account.remove("client_id"))
+        .is_some();
     if let Some(group) = table
         .get_mut("game-default")
         .and_then(toml::Value::as_table_mut)
@@ -148,12 +150,6 @@ fn parse(bytes: &[u8]) -> Result<Launcher> {
         crate::launch::valid_uuid(&account.offline_uuid),
         "Invalid offline UUID"
     );
-    if let Some(id) = &account.client_id {
-        ensure!(
-            crate::launch::valid_uuid(id),
-            "Invalid application client ID"
-        );
-    }
     for group in [
         &mut launcher.mirrors.game,
         &mut launcher.mirrors.mods,
@@ -297,7 +293,6 @@ extra = ""
 active = "offline"
 offline_name = "Player"
 offline_uuid = "00000000-0000-4000-8000-000000000001"
-# client_id = "your application client ID"
 "#,
         toml::to_string(&Mirrors::default())?
     ))

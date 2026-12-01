@@ -31,15 +31,23 @@ pub(crate) fn valid_player_name(name: &str) -> bool {
     (1..=16).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-pub(crate) fn valid_uuid(uuid: &str) -> bool {
-    uuid.len() == 36
-        && uuid.bytes().enumerate().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
+pub(crate) const fn valid_uuid(uuid: &str) -> bool {
+    let bytes = uuid.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let valid = match i {
+            8 | 13 | 18 | 23 => bytes[i] == b'-',
+            _ => bytes[i].is_ascii_hexdigit(),
+        };
+        if !valid {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 pub fn launch(

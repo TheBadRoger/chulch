@@ -105,13 +105,8 @@ pub(crate) fn run() -> Result<i32> {
     match &cli.command {
         Command::Account { action } => {
             match action {
-                AccountAction::Login { client_id } => {
-                    let configured = chulch::settings::load()?.account.client_id;
-                    let id = client_id
-                        .clone()
-                        .or(configured)
-                        .context("Set account.client_id or pass --client-id to sign in")?;
-                    println!("Signed in as {}", chulch::account::login(&id)?);
+                AccountAction::Login => {
+                    println!("Signed in as {}", chulch::account::login()?);
                 }
                 AccountAction::Status => match chulch::account::status()? {
                     Some((name, uuid)) => println!("Saved Minecraft profile: {name} ({uuid})"),

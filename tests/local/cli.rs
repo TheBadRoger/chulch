@@ -40,7 +40,7 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
     };
     let editor_setting = format!("editor = '{editor}'\n");
     let initial = format!(
-        "{editor_setting}[game-default.game]\nextra = ['--label','two words']\n[game-default.jvm]\nmin_memory='16M'\n"
+        "{editor_setting}[game-default.game]\nextra = ['--label','two words']\n[game-default.jvm]\nmin_memory='16M'\n[account]\n# My offline character\nclient_id='retired'\noffline_name='Alex'\n"
     );
     write(&appdata, "chulch/launcher.toml", initial.as_bytes())?;
     let launcher = format!(
@@ -48,9 +48,13 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
     );
     write(f._dir.path(), "next.json", launcher.as_bytes())?;
     cli(&["config"])?;
-    let template: toml::Table =
-        toml::from_str(&fs::read_to_string(f._dir.path().join("opened.json"))?)?;
+    let opened = fs::read_to_string(f._dir.path().join("opened.json"))?;
+    assert!(opened.contains("# My offline character"));
+    let template: toml::Table = toml::from_str(&opened)?;
     assert_eq!(template["jvm-default"]["min_memory"].as_str(), Some("16M"));
+    let account = template["account"].as_table().unwrap();
+    assert_eq!(account["offline_name"].as_str(), Some("Alex"));
+    assert!(!account.contains_key("client_id"));
     assert_eq!(
         template["game-default"]["extra"].as_str(),
         Some("--label 'two words'")
@@ -182,18 +186,34 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
     cli(&["args", "clear"])?;
     let cleared = chulch::saved_args(&f.root, "two")?;
     assert!(cleared.jvm.is_empty() && cleared.game.is_empty());
-    assert!(cli(&["account", "status"])?.contains("No Microsoft account"));
+    let has_app_id = option_env!("CHULCH_MICROSOFT_CLIENT_ID").is_some_and(|id| !id.is_empty());
+    let launch_error = if has_app_id {
+        assert!(cli(&["account", "status"])?.contains("No Microsoft account"));
+        "No Microsoft account saved"
+    } else {
+        for command in ["login", "status"] {
+            assert!(
+                cli(&["account", command])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("offline accounts only")
+            );
+        }
+        "offline accounts only"
+    };
+    assert!(!cli(&["account", "login", "--help"])?.contains("--client-id"));
+    assert!(
+        cli(&["account", "login", "--client-id", "external"])
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected argument")
+    );
     for cmd in [
         &["launch", "two"][..],
         &["launch", "two", "--account", "microsoft"][..],
         &["quick", "two", "World", "--account", "microsoft"],
     ] {
-        assert!(
-            cli(cmd)
-                .unwrap_err()
-                .to_string()
-                .contains("No Microsoft account saved")
-        );
+        assert!(cli(cmd).unwrap_err().to_string().contains(launch_error));
     }
     assert!(
         cli(&["run", "two", "--account", "microsoft", "--player", "Alex"])

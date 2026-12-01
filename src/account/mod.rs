@@ -5,11 +5,26 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::PathBuf};
 
+const CLIENT_ID: Option<&str> = match option_env!("CHULCH_MICROSOFT_CLIENT_ID") {
+    Some(id) if !id.is_empty() => {
+        assert!(
+            crate::launch::valid_uuid(id),
+            "CHULCH_MICROSOFT_CLIENT_ID must be a hyphenated application UUID"
+        );
+        Some(id)
+    }
+    _ => None,
+};
+
+fn client_id() -> Result<&'static str> {
+    CLIENT_ID.context("This build supports offline accounts only. Get the official release at https://github.com/TheBadRoger/chulch/releases.")
+}
+
 /// A Minecraft session issued after Microsoft sign-in and Java entitlement verification.
 pub struct Session {
+    client_id: &'static str,
     pub(crate) player: Player,
     pub(crate) access: String,
-    pub(crate) client: String,
     pub(crate) xuid: String,
 }
 
@@ -22,7 +37,7 @@ impl Session {
             ("--uuid", &self.player.uuid),
             ("--accessToken", &self.access),
             ("--userType", "msa"),
-            ("--clientId", &self.client),
+            ("--clientId", self.client_id),
             ("--xuid", &self.xuid),
         ];
         let mut original = std::mem::take(args).into_iter().peekable();
@@ -74,14 +89,18 @@ impl Vault {
         })
     }
 
-    fn load(&self) -> Result<Option<Saved>> {
+    fn load(&self, client_id: &str) -> Result<Option<Saved>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
         let bytes = protect(&fs::read(&self.path)?, false)?;
-        Ok(Some(
-            serde_json::from_slice(&bytes).context("Invalid saved account. Sign in again.")?,
-        ))
+        let saved: Saved =
+            serde_json::from_slice(&bytes).context("Invalid saved account. Sign in again.")?;
+        ensure!(
+            saved.client.eq_ignore_ascii_case(client_id),
+            "This account was saved for a different application. Run chulch account login again."
+        );
+        Ok(Some(saved))
     }
 
     fn save(&self, account: &Saved) -> Result<()> {
@@ -112,19 +131,16 @@ fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
     anyhow::bail!("Microsoft account storage requires Windows")
 }
 
-pub fn login(client: &str) -> Result<String> {
-    ensure!(
-        crate::launch::valid_uuid(client),
-        "Supply the application (client) ID as a hyphenated GUID"
-    );
-    let service = service::Service::new();
-    let tokens = service.login(client)?;
+pub fn login() -> Result<String> {
+    let id = client_id()?;
+    let service = service::Service::new(id);
+    let tokens = service.login()?;
     let refresh = tokens
         .refresh_token
         .context("Microsoft did not grant offline_access. Sign in again.")?;
-    let session = service.minecraft(client, &tokens.access_token)?;
+    let session = service.minecraft(&tokens.access_token)?;
     Vault::open()?.save(&Saved {
-        client: client.into(),
+        client: id.into(),
         refresh,
         name: session.player.name.clone(),
         uuid: session.player.uuid,
@@ -133,7 +149,8 @@ pub fn login(client: &str) -> Result<String> {
 }
 
 pub fn status() -> Result<Option<(String, String)>> {
-    Ok(Vault::open()?.load()?.map(|s| (s.name, s.uuid)))
+    let id = client_id()?;
+    Ok(Vault::open()?.load(id)?.map(|s| (s.name, s.uuid)))
 }
 
 pub fn logout() -> Result<()> {
@@ -145,17 +162,18 @@ pub fn logout() -> Result<()> {
 }
 
 pub fn session() -> Result<Session> {
+    let id = client_id()?;
     let vault = Vault::open()?;
     let mut account = vault
-        .load()?
+        .load(id)?
         .context("No Microsoft account saved. Run chulch account login first.")?;
-    let service = service::Service::new();
-    let tokens = service.refresh(&account.client, &account.refresh)?;
+    let service = service::Service::new(id);
+    let tokens = service.refresh(&account.refresh)?;
     if let Some(refresh) = tokens.refresh_token {
         account.refresh = refresh;
         vault.save(&account)?;
     }
-    let session = service.minecraft(&account.client, &tokens.access_token)?;
+    let session = service.minecraft(&tokens.access_token)?;
     ensure!(
         session.player.uuid == account.uuid,
         "Minecraft profile changed. Sign in again."
@@ -178,8 +196,8 @@ mod tests {
             path: dir.path().join("account.bin"),
             _lock: crate::storage::lock(&dir.path().join("account.lock"), true)?,
         };
-        let saved = Saved {
-            client: "fixture".into(),
+        let mut saved = Saved {
+            client: "APP".into(),
             refresh: "fake-refresh-for-test".into(),
             name: "Test".into(),
             uuid: "fixture-id".into(),
@@ -191,7 +209,17 @@ mod tests {
                 .windows(saved.refresh.len())
                 .any(|s| s == saved.refresh.as_bytes())
         );
-        assert_eq!(vault.load()?.unwrap().refresh, saved.refresh);
+        assert_eq!(vault.load("app")?.unwrap().refresh, saved.refresh);
+        saved.client = "different-application".into();
+        vault.save(&saved)?;
+        assert!(
+            vault
+                .load("app")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("chulch account login")
+        );
         Ok(())
     }
 }

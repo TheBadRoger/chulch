@@ -16,6 +16,7 @@ const PROFILE: &str = "https://api.minecraftservices.com/minecraft/profile";
 const SCOPE: &str = "XboxLive.signin offline_access";
 
 pub(super) struct Service {
+    client_id: &'static str,
     http: ureq::Agent,
 }
 
@@ -55,7 +56,7 @@ impl Reply {
                 Some("authorization_declined" | "access_denied") => "Authorization was declined.",
                 Some("expired_token") => "The sign-in code expired. Start login again.",
                 Some("invalid_client" | "unauthorized_client") => {
-                    "Check the client ID and public client configuration."
+                    "The chulch application was not authorized for public client sign-in."
                 }
                 _ => match (step, self.status, self.body["XErr"].as_u64()) {
                     ("Xbox authorization", _, Some(2148916233)) => {
@@ -65,7 +66,7 @@ impl Reply {
                         "Check Xbox family and age permissions."
                     }
                     ("Minecraft sign-in", 403, _) => {
-                        "Check that this client ID has Minecraft Java API access."
+                        "Minecraft denied this application's sign-in request."
                     }
                     ("Minecraft profile", 404, _) => {
                         "Set up a Minecraft Java profile before signing in."
@@ -87,8 +88,9 @@ fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Service {
-    pub fn new() -> Self {
+    pub fn new(client_id: &'static str) -> Self {
         Self {
+            client_id,
             http: ureq::Agent::config_builder()
                 .https_only(true)
                 .max_redirects(0)
@@ -108,9 +110,9 @@ impl Service {
         )
     }
 
-    pub fn login(&self, client: &str) -> Result<Tokens> {
+    pub fn login(&self) -> Result<Tokens> {
         let device = self
-            .form(DEVICE, &[("client_id", client), ("scope", SCOPE)])?
+            .form(DEVICE, &[("client_id", self.client_id), ("scope", SCOPE)])?
             .success("Microsoft device authorization")?;
         let lifetime = device["expires_in"]
             .as_u64()
@@ -120,6 +122,9 @@ impl Service {
             .context("Invalid sign-in code lifetime")?;
         let mut interval = device["interval"].as_u64().unwrap_or(5).max(1);
         let code = field(&device, "device_code")?;
+        eprintln!(
+            "Only enter the code shown by the 'chulch account login' command you just ran on this device. Never enter a code sent by someone else."
+        );
         eprintln!(
             "Open {} and enter code {} to sign in.",
             field(&device, "verification_uri")?,
@@ -136,7 +141,7 @@ impl Service {
                 TOKEN,
                 &[
                     ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                    ("client_id", client),
+                    ("client_id", self.client_id),
                     ("device_code", code),
                 ],
             )?;
@@ -154,13 +159,13 @@ impl Service {
         }
     }
 
-    pub fn refresh(&self, client: &str, refresh: &str) -> Result<Tokens> {
+    pub fn refresh(&self, refresh: &str) -> Result<Tokens> {
         let reply = self.form(
             TOKEN,
             &[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh),
-                ("client_id", client),
+                ("client_id", self.client_id),
                 ("scope", SCOPE),
             ],
         )?;
@@ -191,7 +196,7 @@ impl Service {
         .success(step)
     }
 
-    pub fn minecraft(&self, client: &str, access: &str) -> Result<Session> {
+    pub fn minecraft(&self, access: &str) -> Result<Session> {
         let user = self.post(USER,"Xbox sign-in",json!({"RelyingParty":"http://auth.xboxlive.com","TokenType":"JWT",
             "Properties":{"AuthMethod":"RPS","SiteName":"user.auth.xboxlive.com","RpsTicket":format!("d={access}")}}))?;
         let xsts = self.post(
@@ -238,9 +243,9 @@ impl Service {
             .or_else(|| token_xuid(token))
             .unwrap_or_default();
         Ok(Session {
+            client_id: self.client_id,
             player: Player { name, uuid },
             access: token.to_owned(),
-            client: client.to_owned(),
             xuid,
         })
     }
@@ -271,6 +276,7 @@ fn token_xuid(token: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const CLIENT_ID: &str = "test-application";
     use ureq::{
         Body, SendBody,
         http::{Request, Response},
@@ -285,9 +291,14 @@ mod tests {
         let (head, body) = request.into_parts();
         let text = std::io::read_to_string(body.into_reader())?;
         let uri = head.uri.to_string();
+        if matches!(uri.as_str(), DEVICE | TOKEN) {
+            assert!(
+                text.split('&')
+                    .any(|field| field.strip_prefix("client_id=") == Some(CLIENT_ID))
+            );
+        }
         let reply = match uri.as_str() {
             DEVICE => {
-                assert!(text.contains("client_id=fixture"));
                 json!({"device_code":"fixture-device","user_code":"TEST","verification_uri":"https://microsoft.com/link","interval":1,"expires_in":60})
             }
             TOKEN => {
@@ -334,14 +345,15 @@ mod tests {
     #[test]
     fn device_signin_and_refresh_produce_a_verified_game_identity() -> Result<()> {
         let service = Service {
+            client_id: CLIENT_ID,
             http: ureq::Agent::config_builder()
                 .middleware(provider)
                 .build()
                 .into(),
         };
-        let first = service.login("fixture")?;
-        let refreshed = service.refresh("fixture", first.refresh_token.as_deref().unwrap())?;
-        let session = service.minecraft("fixture", &refreshed.access_token)?;
+        let first = service.login()?;
+        let refreshed = service.refresh(first.refresh_token.as_deref().unwrap())?;
+        let session = service.minecraft(&refreshed.access_token)?;
         let mut args = [
             "--username",
             "OfflineFake",
@@ -366,7 +378,7 @@ mod tests {
                 "--userType",
                 "msa",
                 "--clientId",
-                "fixture",
+                CLIENT_ID,
                 "--xuid",
                 "456",
                 "--width",

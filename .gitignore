@@ -20,6 +20,7 @@ __pycache__/
 *.jar
 
 # Local configuration and credentials
+/.cargo/config.toml
 .env
 .env.*
 !.env.example

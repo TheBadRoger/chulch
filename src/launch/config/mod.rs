@@ -113,8 +113,19 @@ pub(crate) fn migrated_text(bytes: &[u8], expected: &toml::Table) -> Result<Stri
         .get("game-default")
         .is_some_and(|g| g.get("jvm").is_some() || g.get("game").is_some());
     let mut out = String::new();
+    let mut account_section = false;
     for line in std::str::from_utf8(bytes)?.split_inclusive('\n') {
         let trimmed = line.trim_start();
+        if trimmed.starts_with('[') {
+            account_section = trimmed.split('#').next().unwrap_or("").trim() == "[account]";
+        }
+        if account_section
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim_end() == "client_id")
+        {
+            continue;
+        }
         if trimmed.starts_with("[game-default.jvm]") {
             out.push_str(&line.replacen("[game-default.jvm]", "[jvm-default]", 1));
         } else if trimmed.starts_with("[game-default.game]") {
