@@ -83,9 +83,11 @@ public class EarlyClient {
         var file = Path.of("mods/early.jar");
         if (!Files.isRegularFile(file)) throw new AssertionError("missing early JAR");
         try (var jar = new java.util.jar.JarFile(file.toFile())) {
-            if (jar.getEntry("META-INF/services/net.minecraftforge.fixture") == null)
+            if (jar.getEntry("META-INF/mods.toml") == null)
                 throw new AssertionError("incorrect early JAR contents");
         }
+        if (Files.exists(Path.of("mods/chulch-discovery.jar")) || System.getProperty("chulch.modList") != null)
+            throw new AssertionError("folder-only launch unexpectedly installed a locator");
         if (Boolean.getBoolean("fixture.edit")) Files.writeString(file, "private edit");
         if (Boolean.getBoolean("fixture.fail")) System.exit(19);
     }
@@ -351,6 +353,28 @@ extra = '--width=800 --fullscreen --label "saved value"'
         false,
     )?;
     assert_eq!(fs::read(&visible)?, b"private edit");
+    recipe["fabric"] = serde_json::json!("47.4.1");
+    let mut unverified = profile;
+    unverified["id"] = serde_json::json!("1.20.1-forge-47.4.1");
+    fs::write(
+        a.source.join("fabric.json"),
+        serde_json::to_vec(&unverified)?,
+    )?;
+    fs::write(&a.manifest, serde_json::to_vec(&recipe)?)?;
+    super::fixture::pack_zip(
+        &a.source.join("early.jar"),
+        "META-INF/mods.toml",
+        &serde_json::json!({}),
+        &[],
+    )?;
+    a.install("unverified")?;
+    let folder = a.root.join("instances/unverified");
+    let jar = folder.join("game/mods/early.jar");
+    assert!(folder.join("shared-mods.json").is_file() && !jar.exists());
+    run(&a.root, &["launch", "unverified", "--java", java], false)?;
+    assert!(!jar.exists() && !folder.join("early-mods-run.json").exists());
+    chulch::private_mods(&a.root, "unverified")?;
+    assert_eq!(fs::read(&jar)?, fs::read(a.source.join("early.jar"))?);
     assert!(chulch::maintenance::verify(&a.root)?.issues.is_empty());
     Ok(())
 }

@@ -4,6 +4,97 @@ use serde_json::{Value, json};
 use std::{fs, path::PathBuf, process::Command};
 
 #[test]
+fn vanilla_pack_uses_single_legacy_profile_and_windows_native_classifier() -> Result<()> {
+    let f = Fixture::new()?;
+    let version = "1.12.2";
+    let base = "versions/1.12.2/1.12.2";
+    let mut mc: Value = serde_json::from_slice(&fs::read(f.source.join("vanilla.json"))?)?;
+    mc["id"] = json!(version);
+    mc["mainClass"] = json!("net.minecraft.client.main.Main");
+    mc["javaVersion"]["majorVersion"] = json!(8);
+    mc["minecraftArguments"] = json!(r#"--username ${auth_player_name} --label "two words""#);
+    let path = "example/input/2/input-2-natives-windows-64.jar";
+    let mut artifact = super::fixture::identity(b"windows");
+    artifact["path"] = json!(path);
+    mc["libraries"] = json!([{"name":"example:input:2",
+        "natives":{"windows":"natives-windows-${arch}","linux":"natives-linux"},
+        "extract":{"exclude":["META-INF/"]},
+        "downloads":{"classifiers":{"natives-windows-64":artifact}}}]);
+    // Mojang's 1.12.2 profile declares text2speech twice, once with its Windows natives.
+    let mut shared = super::fixture::identity(b"shared");
+    shared["path"] = json!("example/input/2/input-2.jar");
+    mc["libraries"][0]["downloads"]["artifact"] = shared.clone();
+    mc["libraries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"example:input:2","downloads":{"artifact":shared}}));
+    write(
+        &f.source,
+        "libraries/example/input/2/input-2.jar",
+        b"shared",
+    )?;
+    write(&f.source, &format!("{base}.jar"), b"client")?;
+    write(
+        &f.source,
+        &format!("{base}.json"),
+        &serde_json::to_vec(&mc)?,
+    )?;
+    write(&f.source, &format!("libraries/{path}"), b"windows")?;
+    let pack = f._dir.path().join("vanilla.mrpack");
+    pack_zip(
+        &pack,
+        "modrinth.index.json",
+        &json!({"formatVersion":1,"game":"minecraft","dependencies":{"minecraft":version},"files":[]}),
+        &[],
+    )?;
+    let install = |id| {
+        chulch::install_pack_with_options(&f.root, id, &pack, Some(&f.source), None, false, true)
+    };
+    install("legacy")?;
+    let info = chulch::info(&f.root, "legacy")?;
+    assert_eq!(info.java_major, 8);
+    let read = |path: PathBuf| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+    let profile = read(f.root.join("instances/legacy/profile.json"))?;
+    let generation = read(f.root.join(format!(
+        "generations/{}.json",
+        profile["generation"].as_str().unwrap()
+    )))?;
+    assert_eq!(generation["mainClass"], "net.minecraft.client.main.Main");
+    assert_eq!(
+        generation["arguments"]["game"],
+        json!(["--username", "${auth_player_name}", "--label", "two words"])
+    );
+    assert_eq!(generation["quickPlay"], false);
+    let layer = read(f.root.join(format!(
+        "layers/{}.json",
+        generation["layers"][0].as_str().unwrap()
+    )))?;
+    assert_eq!(
+        layer["entries"][1]["role"],
+        json!({"native":{"exclude":["META-INF/"]}})
+    );
+    assert_eq!(
+        layer["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["target"] == "libraries/example/input/2/input-2.jar")
+            .count(),
+        1
+    );
+    mc["libraries"][0]["downloads"]["classifiers"] = json!({});
+    write(
+        &f.source,
+        &format!("{base}.json"),
+        &serde_json::to_vec(&mc)?,
+    )?;
+    assert!(
+        format!("{:#}", install("missing").unwrap_err()).contains("missing Windows classifier")
+    );
+    Ok(())
+}
+
+#[test]
 fn curseforge_offline_cache_survives_uninstall_and_preserves_changed_copies() -> Result<()> {
     let f = Fixture::new()?;
     f.install("base")?;

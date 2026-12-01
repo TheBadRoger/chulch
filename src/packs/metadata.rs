@@ -65,11 +65,13 @@ pub(crate) enum PackRole {
     Override,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Role {
     Classpath,
     Library,
+    Native { exclude: Vec<String> },
+    LogConfig,
     Asset,
     Mod,
     Template,
@@ -118,10 +120,19 @@ struct Artifact {
 }
 #[derive(Deserialize)]
 struct LibraryDownloads {
-    artifact: Artifact,
+    artifact: Option<Artifact>,
+    #[serde(default)]
+    classifiers: BTreeMap<String, Artifact>,
+}
+#[derive(Deserialize, Default)]
+struct Extract {
+    #[serde(default)]
+    exclude: Vec<String>,
 }
 #[derive(Deserialize)]
 struct Library {
+    #[serde(default)]
+    extract: Extract,
     url: Option<String>,
     sha1: Option<String>,
     size: Option<u64>,
@@ -129,6 +140,58 @@ struct Library {
     downloads: Option<LibraryDownloads>,
     rules: Option<Vec<Rule>>,
     natives: Option<BTreeMap<String, String>>,
+}
+
+impl Library {
+    fn windows_artifacts(
+        &self,
+        seen: &mut BTreeMap<String, (String, u64, Role)>,
+    ) -> Result<Vec<(&Artifact, Role)>> {
+        let downloads = self
+            .downloads
+            .as_ref()
+            .context("missing Mojang library download")?;
+        let mut result = Vec::new();
+        if let Some(artifact) = &downloads.artifact {
+            result.push((artifact, Role::Classpath));
+        }
+        if let Some(key) = self.natives.as_ref().and_then(|n| n.get("windows")) {
+            let key = key.replace("${arch}", "64");
+            let artifact = downloads
+                .classifiers
+                .get(&key)
+                .with_context(|| format!("missing Windows classifier {key} for {}", self.name))?;
+            result.push((
+                artifact,
+                Role::Native {
+                    exclude: self.extract.exclude.clone(),
+                },
+            ));
+        }
+        ensure!(
+            !result.is_empty() || self.natives.is_some(),
+            "no artifacts for {}",
+            self.name
+        );
+        let mut unique = Vec::new();
+        for (artifact, role) in result {
+            let path = artifact
+                .path
+                .as_deref()
+                .context("missing library artifact path")?;
+            let identity = (artifact.sha1.clone(), artifact.size, role.clone());
+            if let Some(previous) = seen.get(path) {
+                ensure!(
+                    *previous == identity,
+                    "conflicting library declarations for {path}"
+                );
+            } else {
+                seen.insert(path.to_owned(), identity);
+                unique.push((artifact, role));
+            }
+        }
+        Ok(unique)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,12 +208,33 @@ struct Os {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Vanilla {
+    logging: Option<Logging>,
+    main_class: Option<String>,
+    minecraft_arguments: Option<String>,
     arguments: Option<GameArguments>,
     id: String,
     downloads: ClientDownload,
     asset_index: Index,
     libraries: Vec<Library>,
     java_version: JavaVersion,
+}
+
+#[derive(Deserialize)]
+struct Logging {
+    client: Option<ClientLogging>,
+}
+
+#[derive(Deserialize)]
+struct ClientLogging {
+    argument: String,
+    file: LogConfigFile,
+}
+
+#[derive(Deserialize)]
+struct LogConfigFile {
+    id: String,
+    #[serde(flatten)]
+    artifact: Artifact,
 }
 #[derive(Deserialize, Default)]
 struct GameArguments {
@@ -236,6 +320,7 @@ struct JavaVersion {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LoaderProfile {
+    minecraft_arguments: Option<String>,
     id: Option<String>,
     inherits_from: String,
     main_class: String,
@@ -291,6 +376,26 @@ struct Importer<'a> {
 }
 
 impl Importer<'_> {
+    fn library_artifact(
+        &mut self,
+        libraries: &str,
+        artifact: &Artifact,
+        role: Role,
+    ) -> Result<Entry> {
+        let path = artifact
+            .path
+            .as_deref()
+            .context("missing library artifact path")?;
+        self.file(
+            &format!("{libraries}/{path}"),
+            format!("libraries/{path}"),
+            role,
+            Some(&artifact.sha1),
+            Some(artifact.size),
+            artifact.url.as_deref(),
+        )
+    }
+
     fn asset(
         &mut self,
         source: String,
@@ -385,8 +490,20 @@ pub(crate) fn resolve(
     recipe: &Recipe,
     pack_source: &Path,
 ) -> Result<Generation> {
-    let mc = read_json(&under(source, &recipe.client_metadata)?)?;
-    let profile = read_json(&recipe.profile_path(source)?)?;
+    let mc: Vanilla = read_json(&under(source, &recipe.client_metadata)?)?;
+    let profile =
+        if recipe.loader == Loader::Vanilla && recipe.client_metadata == recipe.loader_metadata {
+            LoaderProfile {
+                minecraft_arguments: None,
+                id: None,
+                inherits_from: mc.id.clone(),
+                main_class: mc.main_class.clone().context("missing vanilla mainClass")?,
+                libraries: vec![],
+                arguments: GameArguments::default(),
+            }
+        } else {
+            read_json(&recipe.profile_path(source)?)?
+        };
     resolve_profiles(root, source, recipe, pack_source, (mc, profile), None)
 }
 
@@ -469,29 +586,33 @@ fn resolve_profiles(
         directories: BTreeMap::new(),
     };
     let mut game = Layer::new("game", vec![]);
-    for lib in mc.libraries {
-        if !windows_library(&lib)? {
-            continue;
-        }
+    let logging = mc.logging.and_then(|logging| logging.client);
+    if let Some(log) = &logging {
         ensure!(
-            lib.natives
-                .as_ref()
-                .is_none_or(|n| !n.contains_key("windows")),
-            "legacy native classifiers are not supported by this adapter"
+            log.argument == "-Dlog4j.configurationFile=${path}",
+            "unsupported client logging argument"
         );
-        let a = lib
-            .downloads
-            .context("missing Mojang library download")?
-            .artifact;
-        let path = a.path.context("missing library path")?;
+        component(&log.file.id)?;
+        let target = format!("log_configs/{}", log.file.id);
+        let a = &log.file.artifact;
         game.entries.push(importer.file(
-            &format!("{}/{path}", recipe.libraries),
-            format!("libraries/{path}"),
-            Role::Classpath,
+            &format!("{}/{target}", recipe.assets),
+            target,
+            Role::LogConfig,
             Some(&a.sha1),
             Some(a.size),
             a.url.as_deref(),
         )?);
+    }
+    let mut seen_artifacts = BTreeMap::new();
+    for lib in mc.libraries {
+        if !windows_library(&lib)? {
+            continue;
+        }
+        for (a, role) in lib.windows_artifacts(&mut seen_artifacts)? {
+            game.entries
+                .push(importer.library_artifact(&recipe.libraries, a, role)?);
+        }
     }
     let a = mc.downloads.client;
     game.entries.push(importer.file(
@@ -550,17 +671,28 @@ fn resolve_profiles(
     importer.files.clear();
     importer.directories.clear();
     let mut listed = BTreeSet::new();
+    seen_artifacts.clear();
     for lib in profile.libraries {
         if !windows_library(&lib)? {
             continue;
         }
-        ensure!(
-            lib.natives
+        if lib.natives.is_some()
+            || lib
+                .downloads
                 .as_ref()
-                .is_none_or(|n| !n.contains_key("windows")),
-            "legacy native classifiers are not supported by this adapter"
-        );
-        let a = lib.downloads.as_ref().map(|d| &d.artifact);
+                .and_then(|d| d.artifact.as_ref())
+                .is_some_and(|a| a.path.is_some() && a.url.is_some())
+        {
+            for (artifact, role) in lib.windows_artifacts(&mut seen_artifacts)? {
+                let entry = importer.library_artifact(&recipe.libraries, artifact, role)?;
+                if entry.role == Role::Classpath {
+                    listed.insert(artifact.path.clone().context("missing library path")?);
+                }
+                loader.entries.push(entry);
+            }
+            continue;
+        }
+        let a = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref());
         let path = a
             .and_then(|a| a.path.clone())
             .map_or_else(|| maven_path(&lib.name), Ok)?;
@@ -616,6 +748,9 @@ fn resolve_profiles(
     let loader_id = store::publish_json(root, "layers", &loader)?;
     let pack_id = pack_layer(root, pack_source, recipe, &loader_id)?;
     let mut arguments = Arguments::offline_defaults();
+    if let Some(legacy) = &mc.minecraft_arguments {
+        arguments.game = crate::config::words::split(legacy)?;
+    }
     if let Some(base) = &mc.arguments {
         if !base.jvm.is_empty() {
             arguments.jvm = selected_args(&base.jvm)?;
@@ -625,6 +760,14 @@ fn resolve_profiles(
         }
     }
     arguments.jvm.extend(selected_args(&profile.arguments.jvm)?);
+    if logging.is_some() {
+        arguments
+            .jvm
+            .push("-Dlog4j.configurationFile=${log_config}".into());
+    }
+    if let Some(legacy) = &profile.minecraft_arguments {
+        arguments.game = crate::config::words::split(legacy)?;
+    }
     arguments.game.extend(loader_game);
     Ok(Generation {
         schema_version: Version::V1,
@@ -742,7 +885,9 @@ pub(crate) fn prepare_installer_libraries(
         let Some(downloads) = library.downloads else {
             continue;
         };
-        let a = downloads.artifact;
+        let Some(a) = downloads.artifact else {
+            continue;
+        };
         let (Some(url), Some(path)) = (a.url, a.path) else {
             continue;
         };
@@ -802,31 +947,37 @@ impl Recipe {
             )
         };
         let mut downloads = vec![(&mc.downloads.client, under(base, &self.client_jar)?)];
+        if let Some(log) = mc
+            .logging
+            .as_ref()
+            .and_then(|logging| logging.client.as_ref())
+        {
+            component(&log.file.id)?;
+            downloads.push((
+                &log.file.artifact,
+                under(
+                    base,
+                    &format!("{}/log_configs/{}", self.assets, log.file.id),
+                )?,
+            ));
+        }
+        let mut seen_artifacts = BTreeMap::new();
         for lib in &mc.libraries {
             if !windows_library(lib)? {
                 continue;
             }
-            ensure!(
-                lib.natives
-                    .as_ref()
-                    .is_none_or(|n| !n.contains_key("windows")),
-                "unsupported legacy native classifiers"
-            );
-            let a = &lib
-                .downloads
-                .as_ref()
-                .context("missing library artifact")?
-                .artifact;
-            downloads.push((
-                a,
-                under(
-                    base,
-                    &format!(
-                        "libraries/{}",
-                        a.path.as_deref().context("missing artifact path")?
-                    ),
-                )?,
-            ));
+            for (a, _) in lib.windows_artifacts(&mut seen_artifacts)? {
+                downloads.push((
+                    a,
+                    under(
+                        base,
+                        &format!(
+                            "libraries/{}",
+                            a.path.as_deref().context("missing artifact path")?
+                        ),
+                    )?,
+                ));
+            }
         }
         crate::packs::network::parallel(&downloads, |(artifact, path)| fetch(artifact, path))?;
         if self.loader == Loader::Fabric {
@@ -841,8 +992,16 @@ impl Recipe {
                 profile.inherits_from == mc.id && profile.main_class == FABRIC_MAIN,
                 "Fabric metadata mismatch"
             );
+            seen_artifacts.clear();
             for lib in profile.libraries {
                 if !windows_library(&lib)? {
+                    continue;
+                }
+                if lib.natives.is_some() {
+                    for (a, _) in lib.windows_artifacts(&mut seen_artifacts)? {
+                        let path = a.path.as_deref().context("missing library artifact path")?;
+                        fetch(a, &under(base, &format!("libraries/{path}"))?)?;
+                    }
                     continue;
                 }
                 let path = maven_path(&lib.name)?;
@@ -856,7 +1015,7 @@ impl Recipe {
                 let dest = under(base, &format!("libraries/{path}"))?;
                 // Both profiles may reference the same Maven coordinate.
                 if !dest.try_exists()? {
-                    let a = lib.downloads.as_ref().map(|d| &d.artifact);
+                    let a = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref());
                     let declared = a.map(|a| a.sha1.as_str()).or(lib.sha1.as_deref());
                     let published =
                         if declared.is_none() && url.starts_with("https://maven.fabricmc.net/") {

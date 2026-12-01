@@ -1,5 +1,6 @@
 pub mod config;
 pub mod java;
+mod natives;
 
 use crate::{
     LaunchArguments,
@@ -185,6 +186,7 @@ pub fn launch_with_identity(
     let mut discovery = LaunchArguments::default();
     let mut _bridge = None;
     let mut runtime_entries = Vec::new();
+    let mut log_config = None;
     // An inherited Maven library is replaced by group, artifact and classifier.
     for idx in [1, 0, 2] {
         let layer: Layer = store::record(&root, "layers", &gen_info.layers[idx])?;
@@ -199,21 +201,33 @@ pub fn launch_with_identity(
             )?;
         }
         for entry in layer.entries {
+            if gen_info.argument_profile == "modern-v1"
+                && matches!(entry.role, Role::Classpath | Role::Native { .. })
+                && let Some((artifact, classifier)) = dependency_key(&entry.target)
+            {
+                let key = (artifact.to_owned(), classifier.to_owned());
+                if idx == 1 {
+                    inherited.insert(key);
+                } else if idx == 0 && inherited.contains(&key) {
+                    continue;
+                }
+            }
             match entry.role {
+                Role::LogConfig => {
+                    ensure!(
+                        idx == 0 && log_config.is_none(),
+                        "unexpected client logging configuration"
+                    );
+                    log_config = Some(materialize(&root, view.path(), &entry)?);
+                }
+                Role::Native { ref exclude } => {
+                    ensure!(idx < 2, "native library outside runtime layers");
+                    store::copy_checked(&root, &entry.blob, std::io::sink())?;
+                    let jar = fs::File::open(store::path(&root, &entry.blob)?)?;
+                    natives::extract(jar, &natives, exclude)?;
+                }
                 Role::Asset => ensure!(idx == 0, "unexpected asset outside game layer"),
                 Role::Library | Role::Classpath => {
-                    if gen_info.argument_profile == "modern-v1"
-                        && entry.role == Role::Classpath
-                        && let Some(key) = dependency_key(&entry.target)
-                    {
-                        if idx == 1 {
-                            inherited.insert((key.0.to_owned(), key.1.to_owned()));
-                        } else if idx == 0
-                            && inherited.contains(&(key.0.to_owned(), key.1.to_owned()))
-                        {
-                            continue;
-                        }
-                    }
                     runtime_entries.push((idx, entry));
                 }
                 Role::Mod | Role::Template => {
@@ -286,6 +300,7 @@ pub fn launch_with_identity(
             output.push_str(prefix);
             let value = match key {
                 "library_directory" => libraries.to_str(),
+                "log_config" => log_config.as_deref().and_then(Path::to_str),
                 "classpath_separator" => Some(if cfg!(windows) { ";" } else { ":" }),
                 "classpath" => classpath.to_str(),
                 "version_name" => Some(gen_info.minecraft.as_str()),
@@ -298,6 +313,7 @@ pub fn launch_with_identity(
                 "auth_access_token" => Some("0"),
                 "clientid" | "auth_xuid" => Some(""),
                 "user_type" => Some("legacy"),
+                "user_properties" => Some("{}"),
                 "version_type" => Some("release"),
                 "launcher_name" => Some("chulch"),
                 "launcher_version" => Some(env!("CARGO_PKG_VERSION")),

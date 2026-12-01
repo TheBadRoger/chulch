@@ -204,18 +204,26 @@ impl Input<'_> {
             .dependencies
             .get("minecraft")
             .context("missing Minecraft dependency")?;
-        let (loader, version) = [
-            ("fabric-loader", crate::Loader::Fabric),
-            ("forge", crate::Loader::Forge),
-            ("neoforge", crate::Loader::NeoForge),
-        ]
-        .into_iter()
-        .find_map(|(key, kind)| pack.dependencies.get(key).map(|v| (kind, v)))
-        .context("expected Fabric, Forge or NeoForge")?;
-        ensure!(
-            pack.dependencies.len() == 2,
-            "unsupported additional pack dependency"
-        );
+        let mut extras = pack
+            .dependencies
+            .iter()
+            .filter(|(name, _)| name.as_str() != "minecraft");
+        let (loader, version) = match extras.next() {
+            None => (crate::Loader::Vanilla, mc),
+            Some((name, version)) => {
+                let loader = match name.as_str() {
+                    "fabric-loader" => crate::Loader::Fabric,
+                    "forge" => crate::Loader::Forge,
+                    "neoforge" => crate::Loader::NeoForge,
+                    _ => bail!("unsupported pack dependency: {name}"),
+                };
+                ensure!(
+                    extras.next().is_none(),
+                    "unsupported additional pack dependency"
+                );
+                (loader, version)
+            }
+        };
         let recipe = Recipe::installed(mc, loader, version)?;
         ensure!(pack.files.len() <= MAX_ENTRIES, "too many remote files");
         for (i, f) in pack.files.into_iter().enumerate() {

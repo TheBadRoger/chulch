@@ -76,19 +76,14 @@ pub(crate) fn save(dir: &Path, names: &Selection) -> Result<()> {
     write_json(&under(dir, MANIFEST)?, names)
 }
 
-fn supported(g: &Generation) -> bool {
-    match g.loader {
-        Loader::Forge => g.minecraft == "1.20.1" && g.loader_version.starts_with("47."),
-        Loader::NeoForge => g.minecraft == "1.21.1" && g.loader_version.starts_with("21.1."),
-        Loader::Fabric => g
-            .loader_version
-            .strip_prefix("0.")
-            .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
-            .is_some_and(|v| v >= 16),
-        Loader::Vanilla => false,
-    }
+fn direct_discovery(g: &Generation) -> bool {
+    matches!(
+        (g.loader, g.minecraft.as_str(), g.loader_version.as_str()),
+        (Loader::Forge, "1.20.1", "47.3.12" | "47.4.0" | "47.4.12")
+            | (Loader::NeoForge, "1.21.1", "21.1.248")
+            | (Loader::Fabric, "1.20.1", "0.16.0" | "0.16.9")
+    )
 }
-
 fn name(entry: &Entry) -> Option<&str> {
     let name = entry.target.strip_prefix("game/mods/")?;
     (!name.contains('/') && name.to_ascii_lowercase().ends_with(".jar")).then_some(name)
@@ -97,20 +92,23 @@ fn name(entry: &Entry) -> Option<&str> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
     Locator,
-    EarlyFolder,
+    ModsFolder,
 }
 
 fn route(root: &Path, g: &Generation, entry: &Entry) -> Result<Option<Route>> {
     let Some(name) = name(entry) else {
         return Ok(None);
     };
-    if !supported(g) || name.eq_ignore_ascii_case(BRIDGE) || name.starts_with('.') {
+    if g.loader == Loader::Vanilla || name.eq_ignore_ascii_case(BRIDGE) || name.starts_with('.') {
         return Ok(None);
     }
     let file = File::open(store::path(root, &entry.blob)?)?;
     let Ok(mut jar) = zip::ZipArchive::new(file) else {
         return Ok(None);
     };
+    if !direct_discovery(g) {
+        return Ok(Some(Route::ModsFolder));
+    }
     let descriptor = match g.loader {
         Loader::Fabric => "fabric.mod.json",
         Loader::Forge => "META-INF/mods.toml",
@@ -118,10 +116,10 @@ fn route(root: &Path, g: &Generation, entry: &Entry) -> Result<Option<Route>> {
         Loader::Vanilla => return Ok(None),
     };
     if jar.index_for_name(descriptor).is_none() {
-        return Ok((g.loader != Loader::Fabric).then_some(Route::EarlyFolder));
+        return Ok((g.loader != Loader::Fabric).then_some(Route::ModsFolder));
     }
     if g.loader == Loader::Forge && needs_jcplugin(&mut jar)? {
-        return Ok(Some(Route::EarlyFolder));
+        return Ok(Some(Route::ModsFolder));
     }
     // Early service providers and explicit modules must remain visible to bootstrap discovery.
     if g.loader != Loader::Fabric
@@ -134,7 +132,7 @@ fn route(root: &Path, g: &Generation, entry: &Entry) -> Result<Option<Route>> {
                 })
         })
     {
-        return Ok(Some(Route::EarlyFolder));
+        return Ok(Some(Route::ModsFolder));
     }
     Ok(Some(Route::Locator))
 }
@@ -181,7 +179,7 @@ pub(crate) fn active<'a>(
     let mut result = vec![];
     for entry in &pack.entries {
         if name(entry).is_some() && selected.remove(&entry.blob.sha256).is_some() {
-            if shadowed(dir, entry)? && route(root, g, entry)? == Some(Route::EarlyFolder) {
+            if shadowed(dir, entry)? && route(root, g, entry)? == Some(Route::ModsFolder) {
                 continue;
             }
             result.push(entry);
@@ -364,12 +362,18 @@ pub(crate) fn discovery(
 ) -> Result<Option<Bridge>> {
     load(dir, pack, true)?;
     cleanup_early(dir)?;
+    if !direct_discovery(g) {
+        let old_provider = under(dir, &format!("game/mods/{BRIDGE}"))?;
+        if owned_bridge(&old_provider) {
+            fs::remove_file(old_provider)?;
+        }
+    }
     let entries = active(root, dir, g, pack)?;
     if entries.is_empty() {
         return Ok(None);
     }
     ensure!(
-        supported(g),
+        g.loader != Loader::Vanilla,
         "unsupported shared mod loader; run 'chulch instance private-mods'"
     );
     let list = view.join("shared-mods.list");
@@ -377,7 +381,7 @@ pub(crate) fn discovery(
     let mut early = Vec::new();
     let mut listed = 0;
     for entry in entries {
-        if route(root, g, entry)? == Some(Route::EarlyFolder) {
+        if route(root, g, entry)? == Some(Route::ModsFolder) {
             early.push(entry);
             continue;
         }
