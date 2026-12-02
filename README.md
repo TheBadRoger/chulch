@@ -22,4 +22,6 @@ chulch launch survival
 
 [Installation and updates (Chinese)](docs/install.md) · [Command reference (Chinese)](docs/commands.md)
 
+[Official releases](https://github.com/TheBadRoger/chulch/releases) · [Report an impersonation](https://github.com/TheBadRoger/chulch/issues/new)
+
 chulch is an independent, unofficial Minecraft project.

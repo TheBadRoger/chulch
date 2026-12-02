@@ -5,11 +5,11 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::PathBuf};
 
-const CLIENT_ID: Option<&str> = match option_env!("CHULCH_MICROSOFT_CLIENT_ID") {
+const CLIENT_ID: Option<&str> = match option_env!("CHULCH_RESOLVED_APP_ID") {
     Some(id) if !id.is_empty() => {
         assert!(
             crate::launch::valid_uuid(id),
-            "CHULCH_MICROSOFT_CLIENT_ID must be a hyphenated application UUID"
+            "The resolved application ID must be a hyphenated UUID"
         );
         Some(id)
     }

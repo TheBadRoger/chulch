@@ -12,6 +12,14 @@ chulch --version
 - **确认安装位置**：运行 `(Get-Command chulch).Source`。默认位置是 `%LOCALAPPDATA%\Programs\chulch\bin`。
 - **手动安装**：从最新版发布页下载 `chulch-windows-x64.zip`，解压后在该目录运行 `.\chulch.exe --version`。[下载 Windows 版](https://github.com/TheBadRoger/chulch/releases/latest)
 
+## 核实来源与举报冒用
+
+chulch 的官方 Windows 安装包发布在 [TheBadRoger/chulch 的 GitHub Releases](https://github.com/TheBadRoger/chulch/releases)。
+
+如果遇到冒充 chulch 的下载页、安装包或登录邀请，请将对方的公开网址和版本号提交给维护者。截图请遮住邮箱、设备码和令牌。[向 chulch 维护者报告](https://github.com/TheBadRoger/chulch/issues/new)
+
+发现假冒启动器诱导玩家授权时，也可以通过 Minecraft 官方渠道报告。[Minecraft 可疑应用举报说明](https://help.minecraft.net/hc/en-us/articles/16254801392141)
+
 ## 从源码构建
 
 准备 Rust 1.89 或更高版本的 Windows x64 工具链、PowerShell 5.1 或更高版本和 JDK 21。在源码根目录运行：

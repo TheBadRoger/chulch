@@ -22,4 +22,6 @@ chulch launch survival
 
 [安装与升级](install.md) · [命令参考](commands.md)
 
+[官方发布页](https://github.com/TheBadRoger/chulch/releases) · [举报冒用](install.md#核实来源与举报冒用)
+
 chulch 由社区独立开发，是非官方 Minecraft 产品。

@@ -186,7 +186,7 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
     cli(&["args", "clear"])?;
     let cleared = chulch::saved_args(&f.root, "two")?;
     assert!(cleared.jvm.is_empty() && cleared.game.is_empty());
-    let has_app_id = option_env!("CHULCH_MICROSOFT_CLIENT_ID").is_some_and(|id| !id.is_empty());
+    let has_app_id = option_env!("CHULCH_RESOLVED_APP_ID").is_some_and(|id| !id.is_empty());
     let launch_error = if has_app_id {
         assert!(cli(&["account", "status"])?.contains("No Microsoft account"));
         "No Microsoft account saved"

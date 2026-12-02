@@ -1,22 +1,70 @@
 #Requires -Version 5.1
 <#
-.PARAMETER MicrosoftClientId
-    Embed your distribution's approved public application ID at build time.
-    Release automation may supply CHULCH_MICROSOFT_CLIENT_ID instead.
-    Without either input, the launcher supports offline accounts only.
+.PARAMETER PromptForToken
+    Prompt for the App ID service token with hidden input for this build.
+    Otherwise read CHULCH_APPID_TOKEN from the environment or the project's .env file.
+    Without a token, build with offline accounts only.
 .EXAMPLE
-    .\build.ps1 -Test -Package -MicrosoftClientId $approvedAppId
-    Build and test a Windows package for the publisher that owns this ID.
+    .\build.ps1 -Test -Package -PromptForToken
 #>
 [CmdletBinding()]
 param(
     [switch]$Test,
     [switch]$Package,
-    [ValidatePattern('^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')]
-    [string]$MicrosoftClientId
+    [switch]$PromptForToken
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Get-BuildToken {
+    if ($PromptForToken) {
+        $secret = Read-Host 'App ID service token' -AsSecureString
+        try {
+            if (!$secret.Length) { throw 'A token is required when using -PromptForToken.' }
+            return [Net.NetworkCredential]::new('', $secret).Password
+        } finally { $secret.Dispose() }
+    }
+    if ($env:CHULCH_APPID_TOKEN) { return $env:CHULCH_APPID_TOKEN }
+    $file = Join-Path $PSScriptRoot '.env'
+    if (![IO.File]::Exists($file)) { return }
+    $token = $null
+    foreach ($line in [IO.File]::ReadAllLines($file)) {
+        if ($line -cmatch '^\s*CHULCH_APPID_TOKEN\s*=\s*(.*?)\s*$') {
+            if ($null -ne $token) { throw 'Duplicate CHULCH_APPID_TOKEN in .env.' }
+            $token = $Matches[1]
+            if ($token -match '^("([^"]*)"|''([^'']*)'')$') { $token = $token.Substring(1, $token.Length - 2) }
+            if (!$token) { throw 'CHULCH_APPID_TOKEN in .env is empty.' }
+        }
+    }
+    return $token
+}
+
+function Get-BuildAppId([string]$Token) {
+    if (!$Token) { return }
+    if ($Token -notmatch '^[\x21-\x7e]+\z') { throw 'Invalid App ID service token format.' }
+    Add-Type -AssemblyName System.Net.Http
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $handler.UseProxy = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    try {
+        $client.Timeout = [TimeSpan]::FromSeconds(20)
+        $client.MaxResponseContentBufferSize = 4096
+        $client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Token)
+        try {
+            $response = $client.GetAsync('https://api.chunana.cn/chulch/appid').GetAwaiter().GetResult()
+        } catch { throw 'Cannot retrieve the App ID over HTTPS. Check connectivity and the service certificate.' }
+        try {
+            if ([int]$response.StatusCode -ne 200) { throw "App ID service returned HTTP $([int]$response.StatusCode)." }
+            $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim()
+            $id = [guid]::Empty
+            if (![guid]::TryParseExact($body, 'D', [ref]$id) -or $id -eq [guid]::Empty) {
+                throw 'App ID service returned an invalid application UUID.'
+            }
+            return $id.ToString('D')
+        } finally { $response.Dispose() }
+    } finally { $client.Dispose() }
+}
 
 function New-ReleasePackage($executable, $metadata, $rustDocs) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -68,11 +116,11 @@ function New-ReleasePackage($executable, $metadata, $rustDocs) {
 
 Push-Location -LiteralPath $PSScriptRoot
 $previousEncoding = [Console]::OutputEncoding
-$previousClientId = $env:CHULCH_MICROSOFT_CLIENT_ID
+$previousClientId = $env:CHULCH_RESOLVED_APP_ID
+$previousToken = $env:CHULCH_APPID_TOKEN
 try {
-    if ($PSBoundParameters.ContainsKey('MicrosoftClientId')) {
-        $env:CHULCH_MICROSOFT_CLIENT_ID = $MicrosoftClientId
-    }
+    $env:CHULCH_RESOLVED_APP_ID = Get-BuildAppId (Get-BuildToken)
+    $env:CHULCH_APPID_TOKEN = $null
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     $flags = @('--release', '--locked')
     if ($Package) {
@@ -100,9 +148,8 @@ try {
         New-ReleasePackage $executable $metadata (Join-Path $sysroot 'share/doc/rust')
     }
 } finally {
-    if ($PSBoundParameters.ContainsKey('MicrosoftClientId')) {
-        $env:CHULCH_MICROSOFT_CLIENT_ID = $previousClientId
-    }
+    $env:CHULCH_RESOLVED_APP_ID = $previousClientId
+    $env:CHULCH_APPID_TOKEN = $previousToken
     [Console]::OutputEncoding = $previousEncoding
     Pop-Location
 }
