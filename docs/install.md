@@ -8,6 +8,7 @@ chulch --version
 ```
 
 - **升级**：退出正在运行的 chulch，再运行同一条安装命令。已有实例和存档可以继续使用。
+- 安装器会显示选中的版本，并使用该版本的校验文件核对下载包。
 - **指定安装位置**：在安装命令末尾加上 `-InstallDir 'D:\Tools\chulch'`。加上 `-NoPath` 可自行管理命令路径。
 - **确认安装位置**：运行 `(Get-Command chulch).Source`。默认位置是 `%LOCALAPPDATA%\Programs\chulch\bin`。
 - **手动安装**：从最新版发布页下载 `chulch-windows-x64.zip`，解压后在该目录运行 `.\chulch.exe --version`。[下载 Windows 版](https://github.com/TheBadRoger/chulch/releases/latest)

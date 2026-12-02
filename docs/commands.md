@@ -133,11 +133,14 @@ chulch import 'D:\Games\.minecraft'
 | `chulch launch [实例名] --world 'New World'` | 启动时直接进入指定存档，要求该版本支持单人快速读档。 |
 | `chulch quick 'New World'`、`chulch quick survival 'New World'` | 分别在当前实例或指定实例中直接读档。存档名使用 `info` 中显示的名称。 |
 | `--account offline` | 本次启动使用离线角色。 |
+| `--allow-low-memory` | 即使内存预检告警也继续启动第二个实例。适用于 `launch`、`run` 和 `quick`，仅对本次生效。 |
 | `--player Alex`、`--uuid <UUID>` | 仅本次覆盖离线角色名、UUID，可单独指定。 |
 | `--java 'D:\Java\bin\java.exe'` | 本次使用指定 Java，程序会检查它是否满足该实例的要求。 |
 | `--jvm-arg=-Xmx4G` | 追加一个 JVM 参数，可重复。适用于 `launch`、`run` 和 `quick`。 |
 | `-- --width 1280 --height 720` | 将单独的 `--` 后面的内容作为本次游戏启动参数。 |
 | `chulch java [实例名]` | 查看实例将使用的 Java 版本和路径。自动选择时，加 `--install` 可在缺少匹配版本时下载安装。 |
+
+启动前会显示本次 JVM 的堆上限和 Windows 当前可用物理内存。首个实例余量不足时会提示。用新版 chulch 在同一工作区同时启动多个实例时，若可用内存低于新实例堆上限加 1 GiB，或各实例堆上限之和加 1 GiB 超过物理内存总量，默认停止本次启动。建议先退出另一个实例。堆上限用于估算，游戏实际占用还包括堆外内存。
 
 ## 公共资源、检查与卸载
 

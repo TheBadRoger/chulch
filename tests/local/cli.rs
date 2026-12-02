@@ -187,6 +187,7 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
     let cleared = chulch::saved_args(&f.root, "two")?;
     assert!(cleared.jvm.is_empty() && cleared.game.is_empty());
     let has_app_id = option_env!("CHULCH_RESOLVED_APP_ID").is_some_and(|id| !id.is_empty());
+    assert_eq!(cli(&["account", "_check-support"]).is_ok(), has_app_id);
     let launch_error = if has_app_id {
         assert!(cli(&["account", "status"])?.contains("No Microsoft account"));
         "No Microsoft account saved"
@@ -211,10 +212,28 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
     for cmd in [
         &["launch", "two"][..],
         &["launch", "two", "--account", "microsoft"][..],
-        &["quick", "two", "World", "--account", "microsoft"],
     ] {
         assert!(cli(cmd).unwrap_err().to_string().contains(launch_error));
     }
+    assert!(
+        cli(&[
+            "quick",
+            "two",
+            "Missing",
+            "--account",
+            "microsoft",
+            "--allow-low-memory"
+        ])
+        .unwrap_err()
+        .to_string()
+        .contains("no saved world")
+    );
+    assert!(
+        cli(&["launch", "missing", "--account", "microsoft"])
+            .unwrap_err()
+            .to_string()
+            .contains("no installed instance")
+    );
     assert!(
         cli(&["run", "two", "--account", "microsoft", "--player", "Alex"])
             .unwrap_err()
@@ -243,10 +262,22 @@ fn terminal_workflow_with_persistent_workspace_and_two_archive_formats() -> Resu
         b"saved",
     )?;
     let info: Value = serde_json::from_str(&cli(&["info", "--json"])?)?;
+    assert!(
+        cli(&["quick", "two", "My World", "--account", "microsoft"])
+            .unwrap_err()
+            .to_string()
+            .contains(launch_error)
+    );
     assert_eq!(info["javaMajor"], 21);
     assert_eq!(info["worlds"], json!(["My World"]));
     let held = fs::File::create(f.root.join("instances/two/run.lock"))?;
     held.lock()?;
+    assert!(
+        cli(&["launch", "two", "--account", "microsoft"])
+            .unwrap_err()
+            .to_string()
+            .contains("instance is busy")
+    );
     assert!(
         cli(&["uninstall"])
             .unwrap_err()

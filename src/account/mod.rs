@@ -20,6 +20,10 @@ fn client_id() -> Result<&'static str> {
     CLIENT_ID.context("This build supports offline accounts only. Get the official release at https://github.com/TheBadRoger/chulch/releases.")
 }
 
+pub fn check_support() -> Result<()> {
+    client_id().map(|_| ())
+}
+
 /// A Minecraft session issued after Microsoft sign-in and Java entitlement verification.
 pub struct Session {
     client_id: &'static str,

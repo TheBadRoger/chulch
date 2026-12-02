@@ -4,13 +4,16 @@
     Prompt for the App ID service token with hidden input for this build.
     Otherwise read CHULCH_APPID_TOKEN from the environment or the project's .env file.
     Without a token, build with offline accounts only.
+.PARAMETER RequireAppId
+    Create a Windows release package and check the executable supports authenticated accounts.
 .EXAMPLE
-    .\build.ps1 -Test -Package -PromptForToken
+    .\build.ps1 -Test -Package -RequireAppId
 #>
 [CmdletBinding()]
 param(
     [switch]$Test,
     [switch]$Package,
+    [switch]$RequireAppId,
     [switch]$PromptForToken
 )
 
@@ -121,6 +124,10 @@ $previousToken = $env:CHULCH_APPID_TOKEN
 try {
     $env:CHULCH_RESOLVED_APP_ID = Get-BuildAppId (Get-BuildToken)
     $env:CHULCH_APPID_TOKEN = $null
+    if ($RequireAppId) {
+        if (!$env:CHULCH_RESOLVED_APP_ID) { throw 'An official package requires an App ID service token.' }
+        $Package = $true
+    }
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     $flags = @('--release', '--locked')
     if ($Package) {
@@ -143,6 +150,10 @@ try {
         $executable = Join-Path $metadata.target_directory "$target/release/chulch.exe"
         & $executable --version
         if ($LASTEXITCODE -ne 0) { throw 'Executable version check failed' }
+        if ($RequireAppId) {
+            & $executable account _check-support
+            if ($LASTEXITCODE -ne 0) { throw 'The release executable does not support authenticated accounts.' }
+        }
         $sysroot = & rustc --print sysroot
         if ($LASTEXITCODE -ne 0) { throw 'Cannot locate Rust toolchain notices' }
         New-ReleasePackage $executable $metadata (Join-Path $sysroot 'share/doc/rust')

@@ -13,14 +13,30 @@ if ($env:OS -ne 'Windows_NT' -or $architecture -ne 'AMD64') {
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 if (!$NoPath -and $InstallDir.Contains(';')) { throw 'A PATH entry cannot contain a semicolon. Choose another directory or use -NoPath.' }
 
-$release = 'https://github.com/TheBadRoger/chulch/releases/latest/download'
 $archiveName = 'chulch-windows-x64.zip'
 [IO.Directory]::CreateDirectory($InstallDir) | Out-Null
 $destination = Join-Path $InstallDir 'chulch.exe'
 $staged = Join-Path $InstallDir ("chulch-install-{0}.exe" -f [guid]::NewGuid())
 $download = [IO.Path]::GetTempFileName()
 try {
-    Write-Host 'Downloading the latest chulch release...'
+    $latest = [Net.WebRequest]::Create('https://github.com/TheBadRoger/chulch/releases/latest')
+    $latest.Method = 'HEAD'
+    $latest.AllowAutoRedirect = $false
+    $latest.Timeout = 20000
+    $response = $latest.GetResponse()
+    try {
+        $location = $response.Headers['Location']
+        if (!$location) { throw 'GitHub did not return a release tag.' }
+        $resolved = [Uri]::new($latest.RequestUri, $location)
+    } finally { $response.Dispose() }
+    $prefix = '/TheBadRoger/chulch/releases/tag/'
+    if ($resolved.Host -ne 'github.com' -or !$resolved.AbsolutePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'GitHub did not return a tagged chulch release.'
+    }
+    $tag = [Uri]::UnescapeDataString($resolved.AbsolutePath.Substring($prefix.Length))
+    if (!$tag) { throw 'GitHub returned a release without a tag.' }
+    $release = 'https://github.com/TheBadRoger/chulch/releases/download/' + [Uri]::EscapeDataString($tag)
+    Write-Host "Downloading chulch $tag..."
     Invoke-WebRequest -UseBasicParsing -Uri "$release/$archiveName" -OutFile $download
     $checksum = (Invoke-RestMethod -Uri "$release/$archiveName.sha256").Trim()
     if ($checksum -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $checksum) {

@@ -1,5 +1,6 @@
 pub mod config;
 pub mod java;
+mod memory;
 mod natives;
 
 use crate::{
@@ -13,7 +14,7 @@ use config::read_settings;
 use std::{
     collections::BTreeSet,
     env, fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
 
@@ -126,21 +127,34 @@ pub fn launch_with_identity(
     world: Option<&str>,
     extra: &LaunchArguments,
 ) -> Result<ExitStatus> {
-    let player = match identity {
-        LaunchIdentity::Offline(p) => p,
-        LaunchIdentity::Microsoft(s) => &s.player,
-    };
-    ensure!(
-        valid_player_name(&player.name),
-        "invalid Minecraft player name"
-    );
-    ensure!(
-        valid_uuid(&player.uuid),
-        "expected a hyphenated player UUID"
-    );
+    launch_prepared(
+        prepare_launch(root, id, world)?,
+        java,
+        identity,
+        extra,
+        false,
+    )
+}
+
+pub struct PreparedLaunch<'a> {
+    root: PathBuf,
+    instance: PathBuf,
+    game: PathBuf,
+    world: Option<&'a str>,
+    generation: crate::instances::model::Generation,
+    defaults: config::options::Settings,
+    _running: fs::File,
+}
+
+pub fn prepare_launch<'a>(
+    root: &Path,
+    id: &str,
+    world: Option<&'a str>,
+) -> Result<PreparedLaunch<'a>> {
     let root = std::path::absolute(root)?;
     let instance = instance(&root, id)?;
     let global = lock(&under(&root, "instances.lock")?, true)?;
+    ensure!(instance.is_dir(), "no installed instance named {id:?}");
     let _running = lock(&under(&instance, "run.lock")?, false)?;
     let mut defaults = read_settings(&instance)?;
     defaults.inherit(crate::settings::load()?.launch_defaults())?;
@@ -172,6 +186,45 @@ pub fn launch_with_identity(
         );
     }
     under(&game, "mods")?;
+    Ok(PreparedLaunch {
+        root,
+        instance,
+        game,
+        world,
+        generation: gen_info,
+        defaults,
+        _running,
+    })
+}
+
+pub fn launch_prepared(
+    target: PreparedLaunch<'_>,
+    java: Option<&Path>,
+    identity: LaunchIdentity<'_>,
+    extra: &LaunchArguments,
+    allow_low_memory: bool,
+) -> Result<ExitStatus> {
+    let PreparedLaunch {
+        root,
+        instance,
+        game,
+        world,
+        generation: gen_info,
+        defaults,
+        _running,
+    } = target;
+    let player = match identity {
+        LaunchIdentity::Offline(p) => p,
+        LaunchIdentity::Microsoft(s) => &s.player,
+    };
+    ensure!(
+        valid_player_name(&player.name),
+        "invalid Minecraft player name"
+    );
+    ensure!(
+        valid_uuid(&player.uuid),
+        "expected a hyphenated player UUID"
+    );
     let java = crate::java::select(
         &root,
         gen_info.java_major,
@@ -351,6 +404,7 @@ pub fn launch_with_identity(
     let mut args = defaults.resolve(base, extra);
     args.jvm.extend(discovery.jvm);
     args.game.extend(discovery.game);
+    let _heap = memory::admit(&root, view.path(), &args.jvm, allow_low_memory)?;
     if let LaunchIdentity::Microsoft(session) = identity {
         session.set_game_identity(&mut args.game);
     }

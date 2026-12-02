@@ -8,6 +8,7 @@ use clap::Parser;
 use std::path::Path;
 
 fn launch(root: &Path, id: &str, world: Option<&str>, options: LaunchOptions) -> Result<i32> {
+    let target = chulch::prepare_launch(root, id, world)?;
     let player;
     let session;
     let account = chulch::settings::load()?.account;
@@ -32,8 +33,13 @@ fn launch(root: &Path, id: &str, world: Option<&str>, options: LaunchOptions) ->
         jvm: options.extra.jvm_arg,
         game: options.extra.game_args,
     };
-    let status =
-        chulch::launch_with_identity(root, id, options.java.as_deref(), identity, world, &extra)?;
+    let status = chulch::launch_prepared(
+        target,
+        options.java.as_deref(),
+        identity,
+        &extra,
+        options.allow_low_memory,
+    )?;
     eprintln!("Java: {status}");
     Ok(status.code().unwrap_or(1))
 }
@@ -105,6 +111,7 @@ pub(crate) fn run() -> Result<i32> {
     match &cli.command {
         Command::Account { action } => {
             match action {
+                AccountAction::CheckSupport => chulch::account::check_support()?,
                 AccountAction::Login => {
                     println!("Signed in as {}", chulch::account::login()?);
                 }

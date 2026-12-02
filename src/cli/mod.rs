@@ -24,6 +24,9 @@ struct Cli {
 
 #[derive(Args)]
 struct LaunchOptions {
+    /// Continue a concurrent launch despite the low-memory warning.
+    #[arg(long)]
+    allow_low_memory: bool,
     /// Override automatic Java discovery with this executable.
     #[arg(long)]
     java: Option<PathBuf>,
@@ -42,6 +45,8 @@ struct LaunchOptions {
 
 #[derive(Subcommand)]
 enum AccountAction {
+    #[command(hide = true, name = "_check-support")]
+    CheckSupport,
     /// Sign in on Microsoft's website and save the verified Java account.
     Login,
     /// Show the saved Minecraft profile.

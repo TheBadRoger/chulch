@@ -43,11 +43,12 @@ pub(crate) fn migrate_extra(table: &mut toml::Table, keys: &[&str]) -> Result<bo
     Ok(changed)
 }
 
-fn memory_bytes(key: &str, value: &str) -> Result<u64> {
+pub(crate) fn memory_bytes(key: &str, value: &str) -> Result<u64> {
     let (digits, multiplier) = match value.as_bytes().last().map(u8::to_ascii_lowercase) {
         Some(b'k') => (&value[..value.len() - 1], 1 << 10),
         Some(b'm') => (&value[..value.len() - 1], 1 << 20),
         Some(b'g') => (&value[..value.len() - 1], 1 << 30),
+        Some(b't') => (&value[..value.len() - 1], 1 << 40),
         _ => (value, 1),
     };
     let bytes = digits
